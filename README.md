@@ -27,6 +27,14 @@ ZwiftApp.exe
 
 `rtZwift` is an independent, open-source visual post-processing and rendering experiment. It is not affiliated with, endorsed by, or supported by Zwift, Inc. It does not alter game physics, telemetry, network traffic, or game binaries.
 
+**Use it at your own risk.** `rtZwift` is an unofficial mod, and Zwift has not authorized it. Zwift's [Terms of Service](https://support.zwift.com/en_us/terms-of-service-HJt7VBYyH) prohibit applications that interact with its platform without prior written authorization, so using `rtZwift` may breach those terms and could affect your Zwift account. Read the current terms and decide for yourself before installing it. `rtZwift` comes without warranty of any kind, as stated in its [license](LICENSE).
+
+For context, as of December 2026 we found no public report of a Zwift account being penalized for graphics changes alone, such as edited graphics configuration files or ReShade. The documented sanctions we found involve falsified race data or the publication of a cheat. This is not a guarantee: Zwift's terms let it act on an account at its own discretion.
+
 ## Contributing & agent workflow
 
 See [AGENTS.md](AGENTS.md) for repository rules, branching, issue tracking, skills, and build checks.
+
+## License
+
+`rtZwift`'s source code is licensed under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`).
