@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+*.pdb
+*.exp
+*.lib
+
+# Runtime logs and local OpenGL captures
+*.log
+*.rdc
+frame-trace*
+
+# Local agent harness run directories
+/.agy-runs/
+/.claude-runs/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
