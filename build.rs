@@ -1,0 +1,240 @@
+use std::collections::HashSet;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+const MANIFEST_PATH: &str = "exports/opengl32_exports.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportKind {
+    Forward,
+    Hook,
+}
+
+struct ExportEntry {
+    ordinal: u16,
+    name: String,
+    kind: ExportKind,
+}
+
+fn parse_manifest(raw: &str) -> Vec<ExportEntry> {
+    let mut entries = Vec::new();
+    let mut seen_ordinals = HashSet::new();
+    let mut seen_names = HashSet::new();
+
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        assert!(
+            parts.len() == 3,
+            "Invalid manifest entry at line {line_no}: expected '<ordinal> <name> <forward|hook>'"
+        );
+
+        let ordinal: u16 = parts[0].parse().unwrap_or_else(|e| {
+            panic!("Invalid ordinal '{}' at line {line_no}: {e}", parts[0]);
+        });
+        assert!(ordinal >= 1, "Ordinal must be >= 1 at line {line_no}");
+
+        let name = parts[1];
+        assert!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Invalid export name '{name}' at line {line_no}"
+        );
+
+        let kind = match parts[2] {
+            "forward" => ExportKind::Forward,
+            "hook" => ExportKind::Hook,
+            other => panic!("Invalid export kind '{other}' at line {line_no}"),
+        };
+
+        assert!(
+            seen_ordinals.insert(ordinal),
+            "Duplicate ordinal {ordinal} at line {line_no}"
+        );
+        assert!(
+            seen_names.insert(name.to_owned()),
+            "Duplicate export name '{name}' at line {line_no}"
+        );
+
+        entries.push(ExportEntry {
+            ordinal,
+            name: name.to_owned(),
+            kind,
+        });
+    }
+
+    entries.sort_by_key(|e| e.ordinal);
+    for (idx, entry) in entries.iter().enumerate() {
+        let expected = (idx + 1) as u16;
+        assert_eq!(
+            entry.ordinal, expected,
+            "Export ordinals must be contiguous starting at 1; expected {expected}, found {}",
+            entry.ordinal
+        );
+    }
+
+    assert!(!entries.is_empty(), "Export manifest cannot be empty");
+    entries
+}
+
+fn find_index(entries: &[ExportEntry], target: &str) -> usize {
+    entries
+        .iter()
+        .position(|e| e.name == target)
+        .unwrap_or_else(|| panic!("Required export '{target}' missing from {MANIFEST_PATH}"))
+}
+
+fn generate_def(entries: &[ExportEntry]) -> String {
+    let mut def = String::with_capacity(entries.len() * 48);
+    def.push_str("EXPORTS\n");
+    for entry in entries {
+        let symbol = match entry.kind {
+            ExportKind::Forward => format!("rtz_thunk_{}", entry.name),
+            ExportKind::Hook => format!("rtz_hook_{}", entry.name),
+        };
+        let _ = writeln!(def, "    {}={} @{}", entry.name, symbol, entry.ordinal);
+    }
+    def
+}
+
+fn generate_rust_and_asm(entries: &[ExportEntry]) -> String {
+    let mut rs = String::with_capacity(entries.len() * 192);
+    let count = entries.len();
+    let _ = writeln!(rs, "pub const EXPORT_COUNT: usize = {count};");
+    rs.push_str("\npub const EXPORT_NAMES: [&str; EXPORT_COUNT] = [\n");
+    for entry in entries {
+        let _ = writeln!(rs, "    \"{}\",", entry.name);
+    }
+    rs.push_str("];\n");
+
+    rs.push_str("\npub const EXPORT_ORDINALS: [u16; EXPORT_COUNT] = [\n");
+    for entry in entries {
+        let _ = writeln!(rs, "    {},", entry.ordinal);
+    }
+    rs.push_str("];\n");
+
+    rs.push_str("\npub const HOOKED_EXPORTS: &[&str] = &[\n");
+    for entry in entries
+        .iter()
+        .filter(|e| matches!(e.kind, ExportKind::Hook))
+    {
+        let _ = writeln!(rs, "    \"{}\",", entry.name);
+    }
+    rs.push_str("];\n\n");
+
+    for (const_name, export_name) in [
+        ("IDX_GL_GET_ERROR", "glGetError"),
+        ("IDX_GL_GET_INTEGERV", "glGetIntegerv"),
+        ("IDX_GL_GET_STRING", "glGetString"),
+        ("IDX_WGL_GET_PROC_ADDRESS", "wglGetProcAddress"),
+        ("IDX_WGL_MAKE_CURRENT", "wglMakeCurrent"),
+        ("IDX_WGL_SWAP_BUFFERS", "wglSwapBuffers"),
+    ] {
+        let idx = find_index(entries, export_name);
+        let _ = writeln!(rs, "pub const {const_name}: usize = {idx};");
+    }
+
+    rs.push('\n');
+    rs.push_str("#[cfg(all(target_os = \"windows\", target_arch = \"x86_64\"))]\n");
+    rs.push_str("core::arch::global_asm!(\n");
+
+    let mut asm = String::with_capacity(entries.len() * 160 + 1024);
+    asm.push_str(
+        r#".text
+.p2align 4
+rtz_resolve_trampoline:
+    sub rsp, 0x88
+    mov qword ptr [rsp + 0x20], rcx
+    mov qword ptr [rsp + 0x28], rdx
+    mov qword ptr [rsp + 0x30], r8
+    mov qword ptr [rsp + 0x38], r9
+    movdqu xmmword ptr [rsp + 0x40], xmm0
+    movdqu xmmword ptr [rsp + 0x50], xmm1
+    movdqu xmmword ptr [rsp + 0x60], xmm2
+    movdqu xmmword ptr [rsp + 0x70], xmm3
+    mov rcx, r10
+    call {resolve}
+    movdqu xmm3, xmmword ptr [rsp + 0x70]
+    movdqu xmm2, xmmword ptr [rsp + 0x60]
+    movdqu xmm1, xmmword ptr [rsp + 0x50]
+    movdqu xmm0, xmmword ptr [rsp + 0x40]
+    mov r9, qword ptr [rsp + 0x38]
+    mov r8, qword ptr [rsp + 0x30]
+    mov rdx, qword ptr [rsp + 0x28]
+    mov rcx, qword ptr [rsp + 0x20]
+    add rsp, 0x88
+    jmp rax
+"#,
+    );
+
+    let mut hook_syms = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.kind == ExportKind::Hook {
+            let _ = writeln!(
+                asm,
+                ".globl rtz_hook_{name}\n\
+                 .p2align 4\n\
+                 rtz_hook_{name}:\n\
+                     jmp {{hook_{idx}}}",
+                name = entry.name
+            );
+            hook_syms.push((idx, entry.name.as_str()));
+            continue;
+        }
+        let offset = idx * 8;
+        let _ = writeln!(
+            asm,
+            ".globl rtz_thunk_{name}\n\
+             .p2align 4\n\
+             rtz_thunk_{name}:\n\
+                 lea r10, [rip + {{table}}]\n\
+                 mov rax, qword ptr [r10 + {offset}]\n\
+                 test rax, rax\n\
+                 jz 1f\n\
+                 jmp rax\n\
+             1:\n\
+                 mov r10d, {idx}\n\
+                 jmp rtz_resolve_trampoline",
+            name = entry.name
+        );
+    }
+
+    let _ = writeln!(rs, "    r#\"\n{asm}\"#,");
+    rs.push_str("    table = sym crate::system_gl::RTZ_DISPATCH_TABLE,\n");
+    rs.push_str("    resolve = sym crate::system_gl::rtz_resolve_export,\n");
+    for (idx, name) in hook_syms {
+        let _ = writeln!(rs, "    hook_{idx} = sym crate::hooks::rtz_hook_{name},");
+    }
+    rs.push_str(");\n");
+    rs
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed={MANIFEST_PATH}");
+
+    let raw = fs::read_to_string(MANIFEST_PATH)
+        .unwrap_or_else(|e| panic!("Failed to read {MANIFEST_PATH}: {e}"));
+    let entries = parse_manifest(&raw);
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+
+    let def_path = out_dir.join("opengl32.def");
+    fs::write(&def_path, generate_def(&entries))
+        .unwrap_or_else(|e| panic!("Failed to write {}: {e}", def_path.display()));
+
+    let rs_path = out_dir.join("exports_generated.rs");
+    fs::write(&rs_path, generate_rust_and_asm(&entries))
+        .unwrap_or_else(|e| panic!("Failed to write {}: {e}", rs_path.display()));
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "windows" && target_env == "msvc" {
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def_path.display());
+    }
+}

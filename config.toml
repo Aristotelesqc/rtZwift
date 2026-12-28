@@ -1,0 +1,13 @@
+# rtZwift configuration (place beside opengl32.dll / ZwiftApp.exe)
+
+# Non-optional kill-switch: set to false to bypass all rtZwift hooks
+# and fall back to stock OpenGL passthrough without removing opengl32.dll.
+enabled = true
+
+# Logging verbosity: "off", "error", "warn", "info", or "debug".
+# Writes non-blocking, PII-scrubbed diagnostics to rtzwift.log beside the DLL.
+log_level = "info"
+
+# Log a wglSwapBuffers frame tick every N frames (frame 1 is always logged;
+# 600 frames is approximately 10 seconds at 60 fps; set 0 to log only frame 1).
+swap_log_interval = 600
