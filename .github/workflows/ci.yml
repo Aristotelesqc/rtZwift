@@ -24,6 +24,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record compiled commit SHA
+        id: build_meta
+        shell: pwsh
+        run: |
+          $compiledFull = (git rev-parse HEAD).Trim()
+          $compiledShort = (git rev-parse --short=12 HEAD).Trim()
+          "RTZ_GIT_SHA=$compiledShort" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "compiled_full_sha=$compiledFull" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "compiled_short_sha=$compiledShort" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.101.0
         with:
@@ -47,18 +57,32 @@ jobs:
       - name: Build release DLL
         run: cargo build --release --locked
 
+      - name: Write build metadata
+        shell: pwsh
+        run: |
+          $prHead = '${{ github.event.pull_request.head.sha }}'
+          if ([string]::IsNullOrWhiteSpace($prHead)) { $prHead = 'n/a' }
+          @(
+            "compiled_sha=${{ steps.build_meta.outputs.compiled_full_sha }}"
+            "compiled_short_sha=${{ steps.build_meta.outputs.compiled_short_sha }}"
+            "pr_head_sha=$prHead"
+            "ref=${{ github.ref }}"
+            "event_name=${{ github.event_name }}"
+          ) | Set-Content -Path target/release/build-metadata.txt -Encoding ascii
+
       - name: Verify opengl32.dll export table, SEH unwind, and static CRT
         shell: pwsh
         run: python scripts/verify_exports.py target/release/rtzwift.dll exports/opengl32_exports.txt "$env:SystemRoot\System32\opengl32.dll"
 
       - name: Run proxy DLL integration tests
         shell: pwsh
-        run: python scripts/test_proxy_dll.py target/release/rtzwift.dll "$env:SystemRoot\System32\opengl32.dll"
+        run: python scripts/test_proxy_dll.py target/release/rtzwift.dll "$env:SystemRoot\System32\opengl32.dll" --expected-sha "$env:RTZ_GIT_SHA"
 
       - name: Upload verified release DLL
         uses: actions/upload-artifact@v4
         with:
-          name: rtzwift-${{ github.event.pull_request.head.sha || github.sha }}
+          name: rtzwift-${{ steps.build_meta.outputs.compiled_short_sha }}
           path: |
             target/release/rtzwift.dll
             config.toml
+            target/release/build-metadata.txt

@@ -235,6 +235,9 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 
 fn emit_git_sha() {
     println!("cargo:rerun-if-env-changed=RTZ_GIT_SHA");
+    for path in ["src", "Cargo.toml", "config.toml", "build.rs"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head_path}");
         if let Ok(head_contents) = fs::read_to_string(&head_path) {
@@ -247,12 +250,27 @@ fn emit_git_sha() {
         }
     }
 
-    let sha = env::var("RTZ_GIT_SHA")
+    let sha = if let Some(explicit) = env::var("RTZ_GIT_SHA")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| git_stdout(&["rev-parse", "--short=12", "HEAD"]))
-        .unwrap_or_else(|| "unknown".to_owned());
+    {
+        explicit
+    } else if let Some(git_sha) = git_stdout(&["rev-parse", "--short=12", "HEAD"]) {
+        let is_dirty = Command::new("git")
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| !out.stdout.is_empty());
+        if is_dirty {
+            format!("{git_sha}-dirty")
+        } else {
+            git_sha
+        }
+    } else {
+        "unknown".to_owned()
+    };
     println!("cargo:rustc-env=RTZ_GIT_SHA={sha}");
 }
 

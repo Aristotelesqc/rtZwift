@@ -169,7 +169,10 @@ mod tests {
 
     #[test]
     fn default_config_fails_closed() {
-        assert!(!Config::default().enabled);
+        assert!(
+            !Config::default().enabled,
+            "code default must fail closed when config.toml is absent or invalid"
+        );
         assert!(!is_enabled(&Config::default()));
         assert_eq!(Config::default().log_level, LogLevel::Info);
         assert_eq!(Config::default().swap_log_interval, 600);
@@ -179,7 +182,10 @@ mod tests {
     fn shipped_config_is_explicit_opt_in_and_parses_cleanly() {
         let loaded = parse_config_str(SHIPPED_CONFIG);
         assert!(loaded.warning.is_none());
-        assert!(is_enabled(&loaded.config));
+        assert!(
+            is_enabled(&loaded.config),
+            "shipped config.toml is intentionally an explicit Milestone 1 opt-in bundle"
+        );
         assert_eq!(loaded.config.log_level, LogLevel::Info);
         assert_eq!(loaded.config.swap_log_interval, 600);
     }

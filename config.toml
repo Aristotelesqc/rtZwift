@@ -1,10 +1,15 @@
-# rtZwift configuration (place beside opengl32.dll / ZwiftApp.exe)
+# rtZwift configuration — explicit Milestone 1 diagnostic opt-in bundle.
+# Place beside opengl32.dll / ZwiftApp.exe.
+#
+# Fail-closed default: when this file is missing, unreadable, non-UTF-8
+# (including PowerShell 5.1 UTF-16), or malformed, rtZwift disables all custom
+# hooks (`enabled = false`). This shipped file explicitly opts in (`true`) so
+# Milestone 1 native diagnostic runs immediately capture context and swap logs.
 
 # Non-optional kill-switch: set to false to bypass all rtZwift hooks
 # and fall back to stock OpenGL passthrough without removing opengl32.dll.
-# Missing, unreadable, non-UTF-8 (including PowerShell 5.1 UTF-16), or
-# malformed config.toml files fail closed (enabled = false).
-# Milestone 1 caches this file once at startup; restart the host after edits.
+# Milestone 1 caches this file once at startup; restart the host process after
+# changing `enabled` or any other setting (live hot-reload lands in Milestone 3).
 enabled = true
 
 # Logging verbosity: "off", "error", "warn", "info", or "debug".

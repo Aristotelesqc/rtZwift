@@ -8,7 +8,9 @@ leak between cases. No Zwift files are touched.
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -214,12 +216,28 @@ def make_case_dir(root: pathlib.Path, name: str, proxy_dll: pathlib.Path, cfg_by
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print("Usage: test_proxy_dll.py <proxy_dll_path> <system_opengl32_path>", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(
+        description="Run isolated Windows integration tests against the compiled release proxy DLL."
+    )
+    parser.add_argument("proxy_dll", help="Path to rtzwift.dll")
+    parser.add_argument("system_dll", help="Path to system opengl32.dll")
+    parser.add_argument(
+        "--expected-sha",
+        default=os.environ.get("RTZ_GIT_SHA") or None,
+        help="Expected embedded build revision string in rtzwift.log startup banners",
+    )
+    args = parser.parse_args(argv[1:])
 
-    proxy_dll = pathlib.Path(argv[1]).resolve()
-    system_dll = pathlib.Path(argv[2]).resolve()
+    proxy_dll = pathlib.Path(args.proxy_dll).resolve()
+    system_dll = pathlib.Path(args.system_dll).resolve()
+    expected_sha: str | None = args.expected_sha.strip() if args.expected_sha else None
+
+    def check_sha(case_name: str, log_text: str) -> None:
+        if expected_sha is not None:
+            marker = f"({expected_sha})"
+            assert marker in log_text, (
+                f"case {case_name}: expected build revision {marker!r} in log: {log_text}"
+            )
 
     with tempfile.TemporaryDirectory(prefix="rtzwift-it-") as tmp:
         root = pathlib.Path(tmp)
@@ -261,27 +279,32 @@ def main(argv: list[str]) -> int:
                 assert log_text is not None, "enabled case must create rtzwift.log"
                 assert "initialized (enabled=true" in log_text, log_text
                 assert "frame=1" not in log_text, f"failed swap must not consume frame=1: {log_text}"
+                check_sha(name, log_text)
             elif name == "missing":
                 assert log_text is not None, "missing config must log fail-closed reason"
                 assert "disabled by configuration" in log_text, log_text
                 assert "config.toml not found" in log_text, log_text
                 assert "enabled=true" not in log_text, log_text
+                check_sha(name, log_text)
             elif name == "invalid":
                 assert log_text is not None, "invalid config must log fail-closed reason"
                 assert "disabled by configuration" in log_text, log_text
                 assert "enabled=true" not in log_text, log_text
                 for secret in ("RIDER_SYNTH_725", "bad"):
                     assert secret not in log_text, f"log leaked {secret!r}: {log_text}"
+                check_sha(name, log_text)
             elif name == "misspelled":
                 assert log_text is not None, "misspelled config must log fail-closed reason"
                 assert "disabled by configuration" in log_text, log_text
                 assert "enabled=true" not in log_text, log_text
                 assert "enabeld" not in log_text, log_text
+                check_sha(name, log_text)
             elif name == "utf16":
                 assert log_text is not None, "utf16 config must log fail-closed reason"
                 assert "disabled by configuration" in log_text, log_text
                 assert "could not be read as UTF-8" in log_text, log_text
                 assert "enabled=true" not in log_text, log_text
+                check_sha(name, log_text)
 
             print(f"OK: case '{name}' (GetLastError parity + config/log checks)")
 
@@ -301,10 +324,12 @@ def main(argv: list[str]) -> int:
         )
         wgl_log = wait_and_read_log(wgl_dir / "rtzwift.log")
         assert wgl_log is not None, "WGL case must produce rtzwift.log"
+        check_sha("wgl", wgl_log)
         assert "GL context (made current)" in wgl_log, wgl_log
         assert "GL context (presenting)" in wgl_log, wgl_log
         assert "wglSwapBuffers frame=1 result=1" in wgl_log, wgl_log
-        print("OK: WGL context lifecycle + glClearColor/glGetFloatv cold/warm forwarding")
+        sha_note = f", verified SHA={expected_sha}" if expected_sha else ""
+        print(f"OK: WGL context lifecycle + glClearColor/glGetFloatv cold/warm forwarding{sha_note}")
 
     return 0
 
