@@ -15,13 +15,15 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 ```text
 ZwiftApp.exe
   └─► opengl32.dll (Rust cdylib proxy)
-        ├── Linker-forwarded GL 1.1 exports ──► C:\Windows\System32\opengl32.dll
+        ├── Runtime x86_64 jump thunks (368 exports) ──► system opengl32.dll (GetSystemDirectoryW)
         └── WGL / GL hooks (wglMakeCurrent, wglGetProcAddress, wglSwapBuffers)
               ├── Strict RAII GL state save/restore
               ├── Pre-HUD FBO + depth capture (MSAA resolve if needed)
               ├── Multi-pass GLSL pipeline (Normals -> GTAO -> SSGI -> À-Trous -> AgX)
               └── Hot-reload watcher (config.toml + shaders/*.glsl)
 ```
+
+See [ADR 0001](docs/adr/0001-export-forwarding.md) for the export forwarding, Win64 SEH, FFI, and module-lifetime architecture.
 
 ## Disclaimer
 
