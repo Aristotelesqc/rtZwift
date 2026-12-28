@@ -349,7 +349,7 @@
 345 wglCopyContext forward
 346 wglCreateContext forward
 347 wglCreateLayerContext forward
-348 wglDeleteContext forward
+348 wglDeleteContext hook
 349 wglDescribeLayerPlane forward
 350 wglDescribePixelFormat forward
 351 wglGetCurrentContext forward

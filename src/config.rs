@@ -1,4 +1,4 @@
-//! Fail-safe `config.toml` loader with a non-optional `enabled` kill-switch.
+//! Fail-closed `config.toml` loader with fixed-text diagnostics.
 
 use std::fmt;
 use std::fs;
@@ -33,14 +33,17 @@ impl fmt::Display for LogLevel {
 }
 
 /// Runtime proxy configuration loaded from `config.toml` beside the DLL.
+///
+/// Defaults fail closed (`enabled: false`). Milestone 1 caches the loaded
+/// configuration until the host process restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Non-optional kill-switch. When `false`, all custom hook logic is bypassed.
+    /// Non-optional kill-switch. Custom hooks run only when explicitly `true`.
     pub enabled: bool,
     /// Verbosity threshold for non-blocking file logging.
     pub log_level: LogLevel,
-    /// Interval (in frames) between `wglSwapBuffers` diagnostic ticks.
+    /// Interval (in successful frames) between `wglSwapBuffers` diagnostic ticks.
     /// Frame 1 is always logged when logging is active; `0` logs only frame 1.
     pub swap_log_interval: u64,
 }
@@ -48,51 +51,86 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             log_level: LogLevel::Info,
             swap_log_interval: 600,
         }
     }
 }
 
-/// Result of attempting to load `config.toml`, retaining any non-fatal warning.
+/// Result of attempting to load `config.toml`, retaining any fixed-text warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub config: Config,
     pub warning: Option<String>,
 }
 
-/// Parses TOML text, falling back safely to defaults on any parse error.
-pub fn parse_config_str(toml_str: &str) -> LoadedConfig {
-    match toml::from_str::<Config>(toml_str) {
-        Ok(config) => LoadedConfig {
-            config,
-            warning: None,
-        },
-        Err(err) => LoadedConfig {
-            config: Config::default(),
-            warning: Some(format!(
-                "Invalid config.toml ({err}); falling back to conservative defaults"
-            )),
-        },
+fn disabled(warning: Option<String>) -> LoadedConfig {
+    LoadedConfig {
+        config: Config::default(),
+        warning,
     }
 }
 
-/// Loads `config.toml` from `path`. Never panics and never includes full paths in warnings.
+/// Parses TOML text with fail-closed semantics.
+///
+/// The proxy is active only when `enabled` is explicitly present and boolean
+/// `true`. Invalid sibling settings fall back independently and never
+/// re-enable a disabled proxy. Warnings contain fixed text only: raw TOML
+/// source lines, comments, values, and arbitrary key names never reach logs.
+pub fn parse_config_str(toml_str: &str) -> LoadedConfig {
+    let clean = toml_str.trim_start_matches('\u{feff}');
+    let Ok(table) = clean.parse::<toml::Table>() else {
+        return disabled(Some(
+            "config.toml is not valid TOML; rtZwift is disabled".to_owned(),
+        ));
+    };
+
+    let mut config = Config::default();
+    let mut problems: Vec<&'static str> = Vec::new();
+
+    match table.get("enabled").and_then(toml::Value::as_bool) {
+        Some(enabled) => config.enabled = enabled,
+        None => problems.push("enabled is missing or not true/false; rtZwift is disabled"),
+    }
+    if let Some(value) = table.get("log_level") {
+        match value.clone().try_into::<LogLevel>() {
+            Ok(level) => config.log_level = level,
+            Err(_) => problems.push("log_level is invalid; using the default"),
+        }
+    }
+    if let Some(value) = table.get("swap_log_interval") {
+        match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
+            Some(interval) => config.swap_log_interval = interval,
+            None => problems.push("swap_log_interval is invalid; using the default"),
+        }
+    }
+    if table
+        .keys()
+        .any(|k| !matches!(k.as_str(), "enabled" | "log_level" | "swap_log_interval"))
+    {
+        problems.push("unknown setting ignored");
+    }
+
+    LoadedConfig {
+        config,
+        warning: (!problems.is_empty()).then(|| format!("config.toml: {}", problems.join("; "))),
+    }
+}
+
+/// Loads `config.toml` from `path`. Never panics, fails closed, and never
+/// includes raw file contents or full paths in warnings.
 pub fn load_config_from_path(path: &Path) -> LoadedConfig {
     match fs::read_to_string(path) {
         Ok(contents) => parse_config_str(&contents),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => LoadedConfig {
-            config: Config::default(),
-            warning: None,
-        },
-        Err(err) => LoadedConfig {
-            config: Config::default(),
-            warning: Some(format!(
-                "Failed to read config.toml ({}); falling back to defaults",
-                err.kind()
-            )),
-        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => disabled(Some(
+            "config.toml not found; rtZwift is disabled".to_owned(),
+        )),
+        // Includes UTF-16 files, which Windows PowerShell 5.1 writes by default.
+        Err(err) => disabled(Some(format!(
+            "config.toml could not be read as UTF-8 ({}); rtZwift is disabled",
+            err.kind()
+        ))),
     }
 }
 
@@ -104,83 +142,178 @@ pub fn is_enabled(config: &Config) -> bool {
 
 static GLOBAL_CONFIG: OnceLock<LoadedConfig> = OnceLock::new();
 
-/// Lazily loads `<dll_dir>/config.toml` outside `DllMain` and caches it globally.
+/// Lazily loads `<dll_dir>/config.toml` outside `DllMain` and caches it for
+/// the lifetime of the host process.
 pub fn global_config() -> &'static LoadedConfig {
     GLOBAL_CONFIG.get_or_init(|| match crate::system_gl::dll_directory() {
         Some(dir) => load_config_from_path(&dir.join("config.toml")),
-        None => LoadedConfig {
-            config: Config::default(),
-            warning: None,
-        },
+        None => disabled(None),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::{Logger, ScrubContext};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const SHIPPED_CONFIG: &str = include_str!("../config.toml");
 
-    #[test]
-    fn shipped_config_parses_cleanly() {
-        let loaded = parse_config_str(SHIPPED_CONFIG);
-        assert!(loaded.warning.is_none());
-        assert_eq!(loaded.config, Config::default());
-        assert!(is_enabled(&loaded.config));
-    }
-
-    #[test]
-    fn kill_switch_false_parses_and_disables_hooks() {
-        let loaded = parse_config_str("enabled = false\nlog_level = \"debug\"\n");
-        assert!(loaded.warning.is_none());
-        assert!(!is_enabled(&loaded.config));
-        assert_eq!(loaded.config.log_level, LogLevel::Debug);
-        assert_eq!(loaded.config.swap_log_interval, 600);
-    }
-
-    #[test]
-    fn partial_config_uses_defaults_for_omitted_fields() {
-        let loaded = parse_config_str("swap_log_interval = 120\n");
-        assert!(loaded.warning.is_none());
-        assert!(loaded.config.enabled);
-        assert_eq!(loaded.config.log_level, LogLevel::Info);
-        assert_eq!(loaded.config.swap_log_interval, 120);
-    }
-
-    #[test]
-    fn invalid_toml_falls_back_to_defaults_with_warning() {
-        let loaded = parse_config_str("enabled = [not valid toml");
-        assert!(loaded.warning.is_some());
-        assert_eq!(loaded.config, Config::default());
-    }
-
-    #[test]
-    fn invalid_field_type_falls_back_to_defaults_with_warning() {
-        let loaded = parse_config_str("enabled = \"yes\"\n");
-        assert!(loaded.warning.is_some());
-        assert_eq!(loaded.config, Config::default());
-    }
-
-    #[test]
-    fn missing_file_returns_defaults_without_warning() {
+    fn temp_path(name: &str) -> std::path::PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let missing = std::env::temp_dir().join(format!("rtzwift-missing-{nonce}.toml"));
-        let loaded = load_config_from_path(&missing);
-        assert!(loaded.warning.is_none());
-        assert_eq!(loaded.config, Config::default());
+        std::env::temp_dir().join(format!("rtzwift-cfg-{name}-{nonce}"))
     }
 
     #[test]
-    fn warning_does_not_leak_full_user_path() {
-        let dir_path = Path::new(r"C:\Users\SyntheticUser\does-not-exist-dir\config.toml");
-        let loaded = load_config_from_path(dir_path);
-        if let Some(warning) = loaded.warning {
-            assert!(!warning.contains("SyntheticUser"));
-            assert!(!warning.contains(r"C:\Users"));
+    fn default_config_fails_closed() {
+        assert!(!Config::default().enabled);
+        assert!(!is_enabled(&Config::default()));
+        assert_eq!(Config::default().log_level, LogLevel::Info);
+        assert_eq!(Config::default().swap_log_interval, 600);
+    }
+
+    #[test]
+    fn shipped_config_is_explicit_opt_in_and_parses_cleanly() {
+        let loaded = parse_config_str(SHIPPED_CONFIG);
+        assert!(loaded.warning.is_none());
+        assert!(is_enabled(&loaded.config));
+        assert_eq!(loaded.config.log_level, LogLevel::Info);
+        assert_eq!(loaded.config.swap_log_interval, 600);
+    }
+
+    #[test]
+    fn valid_disabled_and_utf8_bom_disabled_parse_without_warning() {
+        for input in [
+            "enabled = false\nlog_level = \"debug\"\n",
+            "\u{feff}enabled = false\nlog_level = \"debug\"\n",
+        ] {
+            let loaded = parse_config_str(input);
+            assert!(loaded.warning.is_none());
+            assert!(!is_enabled(&loaded.config));
+            assert_eq!(loaded.config.log_level, LogLevel::Debug);
+            assert_eq!(loaded.config.swap_log_interval, 600);
         }
+    }
+
+    #[test]
+    fn malformed_or_misspelled_enabled_always_fails_closed_without_leaking_keys() {
+        for input in [
+            "enabled = \"false\"\n",
+            "enabled = False\n",
+            "enabled = 0\n",
+            "enabeld = false\n",
+            "swap_log_interval = 120\n",
+            "enabled = [not valid toml # RIDER_SYNTH_725\n",
+        ] {
+            let loaded = parse_config_str(input);
+            assert!(
+                !is_enabled(&loaded.config),
+                "expected disabled for {input:?}"
+            );
+            let warning = loaded
+                .warning
+                .as_deref()
+                .expect("expected fixed-text warning");
+            assert!(!warning.contains("enabeld"));
+            assert!(!warning.contains("RIDER_SYNTH_725"));
+            assert!(!warning.contains("not valid toml"));
+        }
+    }
+
+    #[test]
+    fn invalid_siblings_never_reenable_or_leak_source_text() {
+        let input = "\
+enabled = false
+log_level = \"bad\" # RIDER_SYNTH_725
+swap_log_interval = -1
+secret_key = \"top_secret_value\"
+";
+        let loaded = parse_config_str(input);
+        assert!(!is_enabled(&loaded.config));
+        assert_eq!(loaded.config.log_level, LogLevel::Info);
+        assert_eq!(loaded.config.swap_log_interval, 600);
+        let warning = loaded.warning.expect("expected fixed-text warning");
+
+        for forbidden in [
+            "RIDER_SYNTH_725",
+            "bad",
+            "-1",
+            "secret_key",
+            "top_secret_value",
+        ] {
+            assert!(
+                !warning.contains(forbidden),
+                "warning leaked {forbidden:?}: {warning}"
+            );
+        }
+
+        // Verify the final log sink output also contains no leaked TOML text.
+        let log_path = temp_path("leak-check.log");
+        let logger =
+            Logger::new_for_path(log_path.clone(), LogLevel::Warn, ScrubContext::default());
+        logger.log(LogLevel::Warn, &warning);
+        logger.shutdown();
+
+        let contents = fs::read_to_string(&log_path).expect("log file must be written");
+        let _ = fs::remove_file(&log_path);
+        for forbidden in [
+            "RIDER_SYNTH_725",
+            "bad",
+            "-1",
+            "secret_key",
+            "top_secret_value",
+        ] {
+            assert!(
+                !contents.contains(forbidden),
+                "log output leaked {forbidden:?}: {contents}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf16_config_file_fails_closed_without_leaking_path() {
+        let cfg_path = temp_path("utf16.toml");
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for unit in "enabled = false\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&cfg_path, bytes).expect("write utf16 file");
+
+        let loaded = load_config_from_path(&cfg_path);
+        let _ = fs::remove_file(&cfg_path);
+
+        assert!(!is_enabled(&loaded.config));
+        let warning = loaded.warning.expect("utf16 read must produce warning");
+        assert!(warning.contains("could not be read as UTF-8"));
+        assert!(!warning.contains(&cfg_path.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn missing_and_unreadable_paths_fail_closed_with_fixed_text_warning() {
+        let missing = Path::new(r"C:\Users\SyntheticUser\does-not-exist-dir\config.toml");
+        let loaded_missing = load_config_from_path(missing);
+        assert!(!is_enabled(&loaded_missing.config));
+        let missing_warning = loaded_missing
+            .warning
+            .expect("missing config must produce warning");
+        assert!(missing_warning.contains("config.toml not found"));
+        assert!(!missing_warning.contains("SyntheticUser"));
+        assert!(!missing_warning.contains(r"C:\Users"));
+
+        // Passing an existing directory reliably triggers a non-NotFound read error.
+        let dir_path = temp_path("unreadable-dir");
+        fs::create_dir_all(&dir_path).expect("create temp dir");
+        let loaded_dir = load_config_from_path(&dir_path);
+        let _ = fs::remove_dir_all(&dir_path);
+
+        assert!(!is_enabled(&loaded_dir.config));
+        let dir_warning = loaded_dir
+            .warning
+            .expect("unreadable config must produce warning");
+        assert!(dir_warning.contains("could not be read as UTF-8"));
+        assert!(!dir_warning.contains(&dir_path.to_string_lossy().into_owned()));
     }
 }

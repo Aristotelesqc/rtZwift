@@ -2,12 +2,17 @@
 
 # Non-optional kill-switch: set to false to bypass all rtZwift hooks
 # and fall back to stock OpenGL passthrough without removing opengl32.dll.
+# Missing, unreadable, non-UTF-8 (including PowerShell 5.1 UTF-16), or
+# malformed config.toml files fail closed (enabled = false).
+# Milestone 1 caches this file once at startup; restart the host after edits.
 enabled = true
 
 # Logging verbosity: "off", "error", "warn", "info", or "debug".
-# Writes non-blocking, PII-scrubbed diagnostics to rtzwift.log beside the DLL.
+# Writes non-blocking, PII-scrubbed diagnostics to rtzwift.log beside the DLL,
+# falling back to %LOCALAPPDATA%\rtZwift\rtzwift.log and then %TEMP%\rtzwift.log
+# when the DLL directory is not writable (for example under Program Files).
 log_level = "info"
 
-# Log a wglSwapBuffers frame tick every N frames (frame 1 is always logged;
-# 600 frames is approximately 10 seconds at 60 fps; set 0 to log only frame 1).
+# Log a wglSwapBuffers frame tick every N successful frames (frame 1 is always
+# logged; 600 frames is approximately 10 seconds at 60 fps; set 0 for frame 1 only).
 swap_log_interval = 600

@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Windows integration tests against the compiled release proxy DLL.
+
+Each case copies the release DLL as `opengl32.dll` into a fresh temp directory
+and runs in a fresh child process so global config/dispatch/logger caches never
+leak between cases. No Zwift files are touched.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+
+
+def run_child(script: str, args: list[str], cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", script, *args],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def wait_and_read_log(log_path: pathlib.Path) -> str | None:
+    if not log_path.exists():
+        return None
+    return log_path.read_text(encoding="utf-8", errors="replace")
+
+
+LAST_ERROR_SCRIPT = textwrap.dedent(
+    """
+    import ctypes as c
+    import json
+    import sys
+    import time
+
+    dll = c.WinDLL(sys.argv[1], use_last_error=True)
+    swap = dll.wglSwapBuffers
+    swap.argtypes = [c.c_void_p]
+    swap.restype = c.c_int
+    make_cur = dll.wglMakeCurrent
+    make_cur.argtypes = [c.c_void_p, c.c_void_p]
+    make_cur.restype = c.c_int
+
+    out = {"swap": [], "make_current": []}
+    for _ in range(2):
+        c.set_last_error(6543)
+        r = swap(None)
+        out["swap"].append([r, c.get_last_error()])
+    for _ in range(2):
+        c.set_last_error(7654)
+        r = make_cur(None, None)
+        out["make_current"].append([r, c.get_last_error()])
+
+    time.sleep(0.25)
+    print(json.dumps(out))
+    """
+)
+
+FREE_LIBRARY_SCRIPT = textwrap.dedent(
+    """
+    import ctypes as c
+    import sys
+    import time
+
+    k32 = c.WinDLL("kernel32", use_last_error=True)
+    k32.LoadLibraryW.argtypes = [c.c_wchar_p]
+    k32.LoadLibraryW.restype = c.c_void_p
+    k32.FreeLibrary.argtypes = [c.c_void_p]
+    k32.FreeLibrary.restype = c.c_int
+
+    hmod = k32.LoadLibraryW(sys.argv[1])
+    assert hmod, f"LoadLibraryW failed: {c.get_last_error()}"
+    dll = c.WinDLL(sys.argv[1], handle=hmod)
+    swap = dll.wglSwapBuffers
+    swap.argtypes = [c.c_void_p]
+    swap.restype = c.c_int
+    swap(None)
+    time.sleep(0.1)
+    assert k32.FreeLibrary(hmod) != 0, f"FreeLibrary failed: {c.get_last_error()}"
+    time.sleep(0.2)
+    print("OK")
+    """
+)
+
+WGL_FORWARDING_SCRIPT = textwrap.dedent(
+    """
+    import ctypes as c
+    from ctypes import wintypes as w
+    import sys
+    import time
+
+    class PIXELFORMATDESCRIPTOR(c.Structure):
+        _fields_ = [
+            ("nSize", w.WORD),
+            ("nVersion", w.WORD),
+            ("dwFlags", w.DWORD),
+            ("iPixelType", c.c_ubyte),
+            ("cColorBits", c.c_ubyte),
+            ("cRedBits", c.c_ubyte),
+            ("cRedShift", c.c_ubyte),
+            ("cGreenBits", c.c_ubyte),
+            ("cGreenShift", c.c_ubyte),
+            ("cBlueBits", c.c_ubyte),
+            ("cBlueShift", c.c_ubyte),
+            ("cAlphaBits", c.c_ubyte),
+            ("cAlphaShift", c.c_ubyte),
+            ("cAccumBits", c.c_ubyte),
+            ("cAccumRedBits", c.c_ubyte),
+            ("cAccumGreenBits", c.c_ubyte),
+            ("cAccumBlueBits", c.c_ubyte),
+            ("cAccumAlphaBits", c.c_ubyte),
+            ("cDepthBits", c.c_ubyte),
+            ("cStencilBits", c.c_ubyte),
+            ("cAuxBuffers", c.c_ubyte),
+            ("iLayerType", c.c_ubyte),
+            ("bReserved", c.c_ubyte),
+            ("dwLayerMask", w.DWORD),
+            ("dwVisibleMask", w.DWORD),
+            ("dwDamageMask", w.DWORD),
+        ]
+
+    user32 = c.WinDLL("user32", use_last_error=True)
+    gdi32 = c.WinDLL("gdi32", use_last_error=True)
+    gl = c.WinDLL(sys.argv[1], use_last_error=True)
+
+    user32.CreateWindowExW.restype = w.HWND
+    user32.CreateWindowExW.argtypes = [
+        w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
+        c.c_int, c.c_int, c.c_int, c.c_int,
+        w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p,
+    ]
+    user32.GetDC.argtypes = [w.HWND]
+    user32.GetDC.restype = w.HDC
+    user32.ReleaseDC.argtypes = [w.HWND, w.HDC]
+    user32.DestroyWindow.argtypes = [w.HWND]
+
+    gdi32.ChoosePixelFormat.argtypes = [w.HDC, c.POINTER(PIXELFORMATDESCRIPTOR)]
+    gdi32.ChoosePixelFormat.restype = c.c_int
+    gdi32.SetPixelFormat.argtypes = [w.HDC, c.c_int, c.POINTER(PIXELFORMATDESCRIPTOR)]
+    gdi32.SetPixelFormat.restype = w.BOOL
+
+    gl.wglCreateContext.argtypes = [w.HDC]
+    gl.wglCreateContext.restype = c.c_void_p
+    gl.wglMakeCurrent.argtypes = [w.HDC, c.c_void_p]
+    gl.wglMakeCurrent.restype = w.BOOL
+    gl.wglDeleteContext.argtypes = [c.c_void_p]
+    gl.wglDeleteContext.restype = w.BOOL
+    gl.wglSwapBuffers.argtypes = [w.HDC]
+    gl.wglSwapBuffers.restype = w.BOOL
+    gl.glClearColor.argtypes = [c.c_float, c.c_float, c.c_float, c.c_float]
+    gl.glClearColor.restype = None
+    gl.glGetFloatv.argtypes = [c.c_uint, c.POINTER(c.c_float)]
+    gl.glGetFloatv.restype = None
+    gl.glGetError.argtypes = []
+    gl.glGetError.restype = c.c_uint
+
+    hwnd = user32.CreateWindowExW(0, "STATIC", "rtz-test", 0, 0, 0, 64, 64, None, None, None, None)
+    assert hwnd, f"CreateWindowExW failed: {c.get_last_error()}"
+    hdc = user32.GetDC(hwnd)
+    assert hdc, "GetDC failed"
+
+    pfd = PIXELFORMATDESCRIPTOR()
+    pfd.nSize = c.sizeof(pfd)
+    pfd.nVersion = 1
+    pfd.dwFlags = 0x00000004 | 0x00000020 | 0x00000001  # DRAW_TO_WINDOW | SUPPORT_OPENGL | DOUBLEBUFFER
+    pfd.iPixelType = 0
+    pfd.cColorBits = 32
+    pfd.cDepthBits = 24
+
+    pf = gdi32.ChoosePixelFormat(hdc, c.byref(pfd))
+    assert pf != 0, "ChoosePixelFormat failed"
+    assert gdi32.SetPixelFormat(hdc, pf, c.byref(pfd)) != 0, "SetPixelFormat failed"
+
+    hglrc = gl.wglCreateContext(hdc)
+    assert hglrc, "wglCreateContext failed"
+    assert gl.wglMakeCurrent(hdc, hglrc) != 0, "wglMakeCurrent failed"
+
+    # Exercise both cold (first call) and warm (cached thunk) forwarding.
+    for attempt in range(2):
+        gl.glClearColor(0.25, 0.5, 0.75, 1.0)
+        buf = (c.c_float * 4)()
+        gl.glGetFloatv(0x0C22, buf)  # GL_COLOR_CLEAR_VALUE
+        vals = [round(buf[i], 4) for i in range(4)]
+        assert vals == [0.25, 0.5, 0.75, 1.0], f"attempt {attempt}: got {vals}"
+        err = gl.glGetError()
+        assert err == 0, f"attempt {attempt}: glGetError() = {err}"
+
+    assert gl.wglSwapBuffers(hdc) != 0, "wglSwapBuffers failed"
+    assert gl.wglMakeCurrent(None, None) != 0, "release context failed"
+    assert gl.wglDeleteContext(hglrc) != 0, "wglDeleteContext failed"
+    user32.ReleaseDC(hwnd, hdc)
+    user32.DestroyWindow(hwnd)
+    time.sleep(0.25)
+    print("OK")
+    """
+)
+
+
+def make_case_dir(root: pathlib.Path, name: str, proxy_dll: pathlib.Path, cfg_bytes: bytes | None) -> pathlib.Path:
+    case_dir = root / name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(proxy_dll, case_dir / "opengl32.dll")
+    if cfg_bytes is not None:
+        (case_dir / "config.toml").write_bytes(cfg_bytes)
+    return case_dir
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print("Usage: test_proxy_dll.py <proxy_dll_path> <system_opengl32_path>", file=sys.stderr)
+        return 2
+
+    proxy_dll = pathlib.Path(argv[1]).resolve()
+    system_dll = pathlib.Path(argv[2]).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="rtzwift-it-") as tmp:
+        root = pathlib.Path(tmp)
+
+        # 1. System control for GetLastError() parity
+        ctrl_proc = run_child(LAST_ERROR_SCRIPT, [str(system_dll)])
+        assert ctrl_proc.returncode == 0, f"system control failed: {ctrl_proc.stderr}"
+        control = json.loads(ctrl_proc.stdout.strip())
+        print(f"control GetLastError: {control}")
+
+        # 2. Cold & warm GetLastError() parity + fail-closed config matrix
+        invalid_cfg = b'enabled = false\nlog_level = "bad" # RIDER_SYNTH_725\n'
+        misspelled_cfg = b"enabeld = false\n"
+        utf16_cfg = b"\xff\xfe" + "enabled = false\n".encode("utf-16-le")
+
+        matrix: list[tuple[str, bytes | None]] = [
+            ("disabled", b"enabled = false\n"),
+            ("enabled", b"enabled = true\n"),
+            ("missing", None),
+            ("invalid", invalid_cfg),
+            ("misspelled", misspelled_cfg),
+            ("utf16", utf16_cfg),
+        ]
+
+        for name, cfg_bytes in matrix:
+            case_dir = make_case_dir(root, name, proxy_dll, cfg_bytes)
+            proc = run_child(LAST_ERROR_SCRIPT, [str(case_dir / "opengl32.dll")], cwd=case_dir)
+            assert proc.returncode == 0, f"case {name} crashed: {proc.stderr}"
+            result = json.loads(proc.stdout.strip())
+            assert result == control, (
+                f"case {name}: GetLastError mismatch vs system control: "
+                f"got {result}, expected {control}"
+            )
+
+            log_text = wait_and_read_log(case_dir / "rtzwift.log")
+            if name == "disabled":
+                assert log_text is None, f"clean disabled must not create a log: {log_text!r}"
+            elif name == "enabled":
+                assert log_text is not None, "enabled case must create rtzwift.log"
+                assert "initialized (enabled=true" in log_text, log_text
+                assert "frame=1" not in log_text, f"failed swap must not consume frame=1: {log_text}"
+            elif name == "missing":
+                assert log_text is not None, "missing config must log fail-closed reason"
+                assert "disabled by configuration" in log_text, log_text
+                assert "config.toml not found" in log_text, log_text
+                assert "enabled=true" not in log_text, log_text
+            elif name == "invalid":
+                assert log_text is not None, "invalid config must log fail-closed reason"
+                assert "disabled by configuration" in log_text, log_text
+                assert "enabled=true" not in log_text, log_text
+                for secret in ("RIDER_SYNTH_725", "bad"):
+                    assert secret not in log_text, f"log leaked {secret!r}: {log_text}"
+            elif name == "misspelled":
+                assert log_text is not None, "misspelled config must log fail-closed reason"
+                assert "disabled by configuration" in log_text, log_text
+                assert "enabled=true" not in log_text, log_text
+                assert "enabeld" not in log_text, log_text
+            elif name == "utf16":
+                assert log_text is not None, "utf16 config must log fail-closed reason"
+                assert "disabled by configuration" in log_text, log_text
+                assert "could not be read as UTF-8" in log_text, log_text
+                assert "enabled=true" not in log_text, log_text
+
+            print(f"OK: case '{name}' (GetLastError parity + config/log checks)")
+
+        # 3. Dynamic LoadLibraryW -> wglSwapBuffers -> FreeLibrary survival
+        unload_dir = make_case_dir(root, "unload", proxy_dll, b"enabled = true\n")
+        unload_proc = run_child(FREE_LIBRARY_SCRIPT, [str(unload_dir / "opengl32.dll")], cwd=unload_dir)
+        assert unload_proc.returncode == 0, (
+            f"FreeLibrary survival test failed (rc={unload_proc.returncode}): {unload_proc.stderr}"
+        )
+        print("OK: dynamic LoadLibraryW -> wglSwapBuffers -> FreeLibrary survived")
+
+        # 4. Multi-argument forwarding and real WGL context lifecycle
+        wgl_dir = make_case_dir(root, "wgl", proxy_dll, b"enabled = true\n")
+        wgl_proc = run_child(WGL_FORWARDING_SCRIPT, [str(wgl_dir / "opengl32.dll")], cwd=wgl_dir)
+        assert wgl_proc.returncode == 0, (
+            f"WGL forwarding test failed (rc={wgl_proc.returncode}): {wgl_proc.stderr}"
+        )
+        wgl_log = wait_and_read_log(wgl_dir / "rtzwift.log")
+        assert wgl_log is not None, "WGL case must produce rtzwift.log"
+        assert "GL context (made current)" in wgl_log, wgl_log
+        assert "GL context (presenting)" in wgl_log, wgl_log
+        assert "wglSwapBuffers frame=1 result=1" in wgl_log, wgl_log
+        print("OK: WGL context lifecycle + glClearColor/glGetFloatv cold/warm forwarding")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

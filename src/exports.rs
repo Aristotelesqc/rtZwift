@@ -105,7 +105,12 @@ mod tests {
             .map(|e| e.name.as_str())
             .collect();
 
-        for required in ["wglGetProcAddress", "wglMakeCurrent", "wglSwapBuffers"] {
+        for required in [
+            "wglDeleteContext",
+            "wglGetProcAddress",
+            "wglMakeCurrent",
+            "wglSwapBuffers",
+        ] {
             assert!(
                 hooked_in_manifest.contains(&required),
                 "Expected '{required}' to be marked hook in manifest"
@@ -123,6 +128,11 @@ mod tests {
         assert_eq!(EXPORT_NAMES[IDX_GL_GET_ERROR], "glGetError");
         assert_eq!(EXPORT_NAMES[IDX_GL_GET_INTEGERV], "glGetIntegerv");
         assert_eq!(EXPORT_NAMES[IDX_GL_GET_STRING], "glGetString");
+        assert_eq!(EXPORT_NAMES[IDX_WGL_DELETE_CONTEXT], "wglDeleteContext");
+        assert_eq!(
+            EXPORT_NAMES[IDX_WGL_GET_CURRENT_CONTEXT],
+            "wglGetCurrentContext"
+        );
         assert_eq!(EXPORT_NAMES[IDX_WGL_GET_PROC_ADDRESS], "wglGetProcAddress");
         assert_eq!(EXPORT_NAMES[IDX_WGL_MAKE_CURRENT], "wglMakeCurrent");
         assert_eq!(EXPORT_NAMES[IDX_WGL_SWAP_BUFFERS], "wglSwapBuffers");

@@ -1,7 +1,7 @@
 //! rtZwift — standalone Rust `opengl32.dll` proxy and rendering pipeline.
 //!
 //! Milestone 1 implements a passthrough proxy with directory-independent export
-//! forwarding, a fail-safe `config.toml` loader with an `enabled` kill-switch,
+//! forwarding, a fail-closed `config.toml` loader with an `enabled` kill-switch,
 //! non-blocking PII-scrubbed diagnostics, and lightweight WGL context hooks.
 
 pub mod config;
@@ -14,13 +14,14 @@ pub mod system_gl;
 mod dll_entry {
     use core::ffi::c_void;
     use windows_sys::Win32::Foundation::{BOOL, HINSTANCE, TRUE};
-    use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
     use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
     /// Minimal, loader-lock-safe DLL entrypoint.
     ///
-    /// Never calls `LoadLibrary`, allocates heap memory, spawns threads, or
-    /// performs file I/O here. All initialization happens lazily on first use.
+    /// Never calls `LoadLibrary`, `DisableThreadLibraryCalls` (disallowed with
+    /// `+crt-static` and ineffective with static TLS), allocates heap memory,
+    /// spawns threads, or performs file I/O here. All initialization happens
+    /// lazily on first use.
     unsafe extern "system" fn dll_main_impl(
         hinst: HINSTANCE,
         reason: u32,
@@ -28,7 +29,6 @@ mod dll_entry {
     ) -> BOOL {
         if reason == DLL_PROCESS_ATTACH {
             crate::system_gl::set_self_module(hinst as usize);
-            let _ = DisableThreadLibraryCalls(hinst);
         }
         TRUE
     }

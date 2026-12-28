@@ -17,12 +17,15 @@ jobs:
   windows:
     name: Build, Lint, and Test (Windows x64)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
@@ -36,14 +39,26 @@ jobs:
 
       - name: Run Clippy
         shell: pwsh
-        run: cargo clippy --all-targets '--' -D warnings
+        run: cargo clippy --locked --all-targets '--' -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build release DLL
-        run: cargo build --release
+        run: cargo build --release --locked
 
-      - name: Verify opengl32.dll export table
+      - name: Verify opengl32.dll export table, SEH unwind, and static CRT
         shell: pwsh
-        run: python scripts/verify_exports.py target/release/rtzwift.dll exports/opengl32_exports.txt C:\Windows\System32\opengl32.dll
+        run: python scripts/verify_exports.py target/release/rtzwift.dll exports/opengl32_exports.txt "$env:SystemRoot\System32\opengl32.dll"
+
+      - name: Run proxy DLL integration tests
+        shell: pwsh
+        run: python scripts/test_proxy_dll.py target/release/rtzwift.dll "$env:SystemRoot\System32\opengl32.dll"
+
+      - name: Upload verified release DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtzwift-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            target/release/rtzwift.dll
+            config.toml

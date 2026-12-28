@@ -1,10 +1,86 @@
 //! Lightweight WGL passthrough hooks and OpenGL context diagnostics.
 //!
-//! Milestone 1 hooks only `wglMakeCurrent`, `wglGetProcAddress`, and
-//! `wglSwapBuffers` as transparent passthroughs. When `enabled = false` in
-//! `config.toml`, all diagnostic/hook logic is completely bypassed.
+//! Milestone 1 hooks `wglDeleteContext`, `wglGetProcAddress`, `wglMakeCurrent`,
+//! and `wglSwapBuffers` as transparent passthroughs. When `enabled = false` in
+//! `config.toml`, all diagnostic/hook logic is bypassed (except one-time
+//! startup logging of a fail-closed configuration warning).
 
-use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
+
+use crate::config::{is_enabled, LoadedConfig};
+
+/// Tracks distinct `HGLRC` handles seen on `wglMakeCurrent` and on presentation
+/// (`wglSwapBuffers`), with bounded capacity and eviction on `wglDeleteContext`.
+#[derive(Debug)]
+pub struct ContextTracker {
+    seen: HashSet<usize>,
+    presented: HashSet<usize>,
+    capacity: usize,
+}
+
+impl ContextTracker {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            presented: HashSet::new(),
+            capacity,
+        }
+    }
+
+    pub fn record_made_current(&mut self, hglrc_id: usize) -> bool {
+        if hglrc_id == 0 || self.seen.len() >= self.capacity {
+            return false;
+        }
+        self.seen.insert(hglrc_id)
+    }
+
+    pub fn record_presented(&mut self, hglrc_id: usize) -> bool {
+        if hglrc_id == 0 || self.presented.len() >= self.capacity {
+            return false;
+        }
+        self.presented.insert(hglrc_id)
+    }
+
+    pub fn evict(&mut self, hglrc_id: usize) {
+        self.seen.remove(&hglrc_id);
+        self.presented.remove(&hglrc_id);
+    }
+}
+
+/// Counts successful presentations separately from failed `wglSwapBuffers` calls
+/// so a failing swap (e.g. `wglSwapBuffers(NULL)`) never consumes `frame = 1`.
+#[derive(Debug, Default)]
+pub struct SwapCounter {
+    successful: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl SwapCounter {
+    pub const fn new() -> Self {
+        Self {
+            successful: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record(&self, succeeded: bool) -> Option<u64> {
+        if succeeded {
+            Some(self.successful.fetch_add(1, Ordering::Relaxed) + 1)
+        } else {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    pub fn successful_count(&self) -> u64 {
+        self.successful.load(Ordering::Relaxed)
+    }
+
+    pub fn failed_count(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
 
 /// Parses `(major, minor)` from an OpenGL `GL_VERSION` string such as
 /// `"4.6.0 NVIDIA 560.94"`, `"3.2 Core"`, or `"2.1"`.
@@ -72,44 +148,95 @@ pub fn should_log_swap_tick(frame: u64, interval: u64) -> bool {
     frame == 1 || (interval > 0 && frame.is_multiple_of(interval))
 }
 
-/// Testable kill-switch dispatch helper for `wglMakeCurrent`.
-pub fn dispatch_wgl_make_current<F, C>(
-    enabled: bool,
+#[inline]
+fn maybe_log_disabled_warning<W: FnOnce()>(loaded: &LoadedConfig, on_disabled_warning: W) {
+    if loaded.warning.is_some() {
+        on_disabled_warning();
+    }
+}
+
+/// Shared dispatch control flow for `wglMakeCurrent`.
+pub fn dispatch_wgl_make_current<F, W, C>(
+    loaded: &LoadedConfig,
     hglrc_id: usize,
     real_call: F,
-    on_new_context: C,
+    on_disabled_warning: W,
+    on_active_context: C,
 ) -> i32
 where
     F: FnOnce() -> i32,
+    W: FnOnce(),
     C: FnOnce(usize),
 {
     let result = real_call();
-    if enabled && result != 0 && hglrc_id != 0 {
-        on_new_context(hglrc_id);
+    if !is_enabled(&loaded.config) {
+        maybe_log_disabled_warning(loaded, on_disabled_warning);
+        return result;
+    }
+    if result != 0 && hglrc_id != 0 {
+        on_active_context(hglrc_id);
     }
     result
 }
 
-/// Testable kill-switch dispatch helper for `wglGetProcAddress`.
-pub fn dispatch_wgl_get_proc_address<F>(enabled: bool, real_call: F) -> usize
+/// Shared dispatch control flow for `wglGetProcAddress`.
+pub fn dispatch_wgl_get_proc_address<F, W>(
+    loaded: &LoadedConfig,
+    real_call: F,
+    on_disabled_warning: W,
+) -> usize
 where
     F: FnOnce() -> usize,
+    W: FnOnce(),
 {
-    // Milestone 1 forwards transparently regardless of `enabled`.
-    // Milestone 2 will intercept modern GL function names here when `enabled`.
-    let _ = enabled;
-    real_call()
+    let result = real_call();
+    if !is_enabled(&loaded.config) {
+        maybe_log_disabled_warning(loaded, on_disabled_warning);
+    }
+    result
 }
 
-/// Testable kill-switch dispatch helper for `wglSwapBuffers`.
-pub fn dispatch_wgl_swap_buffers<F, L>(enabled: bool, real_call: F, on_swap: L) -> i32
+/// Shared dispatch control flow for `wglSwapBuffers`.
+pub fn dispatch_wgl_swap_buffers<F, W, L>(
+    loaded: &LoadedConfig,
+    real_call: F,
+    on_disabled_warning: W,
+    on_active_swap: L,
+) -> i32
 where
     F: FnOnce() -> i32,
+    W: FnOnce(),
     L: FnOnce(i32),
 {
     let result = real_call();
-    if enabled {
-        on_swap(result);
+    if !is_enabled(&loaded.config) {
+        maybe_log_disabled_warning(loaded, on_disabled_warning);
+        return result;
+    }
+    on_active_swap(result);
+    result
+}
+
+/// Shared dispatch control flow for `wglDeleteContext`.
+pub fn dispatch_wgl_delete_context<F, W, E>(
+    loaded: &LoadedConfig,
+    hglrc_id: usize,
+    real_call: F,
+    on_disabled_warning: W,
+    on_deleted: E,
+) -> i32
+where
+    F: FnOnce() -> i32,
+    W: FnOnce(),
+    E: FnOnce(usize),
+{
+    let result = real_call();
+    if !is_enabled(&loaded.config) {
+        maybe_log_disabled_warning(loaded, on_disabled_warning);
+        return result;
+    }
+    if result != 0 && hglrc_id != 0 {
+        on_deleted(hglrc_id);
     }
     result
 }
@@ -117,9 +244,8 @@ where
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use core::ffi::CStr;
-    use core::sync::atomic::{AtomicU64, Ordering};
-    use std::collections::HashSet;
+    use core::ffi::{c_void, CStr};
+    use core::ptr::{self, NonNull};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::{Mutex, OnceLock};
 
@@ -127,13 +253,14 @@ mod platform {
     use windows_sys::Win32::Graphics::Gdi::HDC;
     use windows_sys::Win32::Graphics::OpenGL::HGLRC;
 
-    use crate::config::{global_config, is_enabled, LogLevel};
+    use crate::config::{global_config, LogLevel};
     use crate::exports::{
-        IDX_GL_GET_INTEGERV, IDX_GL_GET_STRING, IDX_WGL_GET_PROC_ADDRESS, IDX_WGL_MAKE_CURRENT,
+        IDX_GL_GET_INTEGERV, IDX_GL_GET_STRING, IDX_WGL_DELETE_CONTEXT,
+        IDX_WGL_GET_CURRENT_CONTEXT, IDX_WGL_GET_PROC_ADDRESS, IDX_WGL_MAKE_CURRENT,
         IDX_WGL_SWAP_BUFFERS,
     };
     use crate::logging;
-    use crate::system_gl::resolve_export_ptr;
+    use crate::system_gl::{try_resolve_export_ptr, LastErrorGuard};
 
     const GL_VENDOR: u32 = 0x1F00;
     const GL_RENDERER: u32 = 0x1F01;
@@ -147,11 +274,24 @@ mod platform {
     type WglMakeCurrentFn = unsafe extern "system" fn(HDC, HGLRC) -> BOOL;
     type WglGetProcAddressFn = unsafe extern "system" fn(*const u8) -> *const c_void;
     type WglSwapBuffersFn = unsafe extern "system" fn(HDC) -> BOOL;
+    type WglDeleteContextFn = unsafe extern "system" fn(HGLRC) -> BOOL;
+    type WglGetCurrentContextFn = unsafe extern "system" fn() -> HGLRC;
     type GlGetStringFn = unsafe extern "system" fn(u32) -> *const u8;
     type GlGetIntegervFn = unsafe extern "system" fn(u32, *mut i32);
 
-    static SEEN_CONTEXTS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-    static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static CONTEXT_TRACKER: OnceLock<Mutex<ContextTracker>> = OnceLock::new();
+    static SWAP_COUNTER: SwapCounter = SwapCounter::new();
+
+    fn tracker() -> &'static Mutex<ContextTracker> {
+        CONTEXT_TRACKER.get_or_init(|| Mutex::new(ContextTracker::new(MAX_TRACKED_CONTEXTS)))
+    }
+
+    fn resolve_typed_for_call(index: usize) -> Option<NonNull<c_void>> {
+        let _incoming_error = LastErrorGuard::capture();
+        catch_unwind(AssertUnwindSafe(|| try_resolve_export_ptr(index)))
+            .ok()
+            .flatten()
+    }
 
     unsafe fn gl_string(gl_get_string: GlGetStringFn, name: u32) -> String {
         let ptr = gl_get_string(name);
@@ -161,26 +301,11 @@ mod platform {
         CStr::from_ptr(ptr.cast()).to_string_lossy().into_owned()
     }
 
-    unsafe fn probe_and_log_context(hglrc_id: usize) {
-        let seen = SEEN_CONTEXTS.get_or_init(|| Mutex::new(HashSet::new()));
-        let is_new = match seen.lock() {
-            Ok(mut guard) => {
-                if guard.len() >= MAX_TRACKED_CONTEXTS {
-                    false
-                } else {
-                    guard.insert(hglrc_id)
-                }
-            }
-            Err(_) => false,
-        };
-        if !is_new {
+    unsafe fn probe_and_log_context(role: &str, hglrc_id: usize) {
+        let Some(get_string_ptr) = try_resolve_export_ptr(IDX_GL_GET_STRING) else {
             return;
-        }
-
-        let gl_get_string: GlGetStringFn =
-            core::mem::transmute(resolve_export_ptr(IDX_GL_GET_STRING));
-        let gl_get_integerv: GlGetIntegervFn =
-            core::mem::transmute(resolve_export_ptr(IDX_GL_GET_INTEGERV));
+        };
+        let gl_get_string: GlGetStringFn = core::mem::transmute(get_string_ptr.as_ptr());
 
         let vendor = gl_string(gl_get_string, GL_VENDOR);
         let renderer = gl_string(gl_get_string, GL_RENDERER);
@@ -191,12 +316,15 @@ mod platform {
         let mut profile_mask = 0i32;
 
         if major >= 3 {
-            gl_get_integerv(GL_MAJOR_VERSION, &mut major);
-            gl_get_integerv(GL_MINOR_VERSION, &mut minor);
-            gl_get_integerv(GL_CONTEXT_FLAGS, &mut flags);
-        }
-        if (major, minor) >= (3, 2) {
-            gl_get_integerv(GL_CONTEXT_PROFILE_MASK, &mut profile_mask);
+            if let Some(get_int_ptr) = try_resolve_export_ptr(IDX_GL_GET_INTEGERV) {
+                let gl_get_integerv: GlGetIntegervFn = core::mem::transmute(get_int_ptr.as_ptr());
+                gl_get_integerv(GL_MAJOR_VERSION, &mut major);
+                gl_get_integerv(GL_MINOR_VERSION, &mut minor);
+                gl_get_integerv(GL_CONTEXT_FLAGS, &mut flags);
+                if (major, minor) >= (3, 2) {
+                    gl_get_integerv(GL_CONTEXT_PROFILE_MASK, &mut profile_mask);
+                }
+            }
         }
 
         let profile_label = format_profile_mask(major, minor, profile_mask);
@@ -205,7 +333,7 @@ mod platform {
         logging::log(
             LogLevel::Info,
             &format!(
-                "GL context {hglrc_id:#x}: version={major}.{minor} ({version}) profile={profile_label} flags={flags_label} vendor={vendor} renderer={renderer}"
+                "GL context ({role}) {hglrc_id:#x}: version={major}.{minor} ({version}) profile={profile_label} flags={flags_label} vendor={vendor} renderer={renderer}"
             ),
         );
     }
@@ -213,15 +341,33 @@ mod platform {
     /// Hooked `wglMakeCurrent`: forwards to system OpenGL and logs context metadata once per context.
     #[allow(non_snake_case)]
     pub(crate) unsafe extern "system" fn rtz_hook_wglMakeCurrent(hdc: HDC, hglrc: HGLRC) -> BOOL {
-        let real_fn: WglMakeCurrentFn =
-            core::mem::transmute(resolve_export_ptr(IDX_WGL_MAKE_CURRENT));
+        let Some(real_ptr) = resolve_typed_for_call(IDX_WGL_MAKE_CURRENT) else {
+            return 0;
+        };
+        let real_fn: WglMakeCurrentFn = core::mem::transmute(real_ptr.as_ptr());
         let result = real_fn(hdc, hglrc);
+        let _real_error = LastErrorGuard::capture();
 
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let loaded = global_config();
-            if is_enabled(&loaded.config) && result != 0 && !hglrc.is_null() {
-                probe_and_log_context(hglrc as usize);
-            }
+            dispatch_wgl_make_current(
+                loaded,
+                hglrc as usize,
+                || result,
+                logging::ensure_startup_logged,
+                |id| {
+                    if loaded.config.log_level < LogLevel::Info {
+                        return;
+                    }
+                    let should_probe = tracker()
+                        .lock()
+                        .map(|mut guard| guard.record_made_current(id))
+                        .unwrap_or(false);
+                    if should_probe {
+                        probe_and_log_context("made current", id);
+                    }
+                },
+            );
         }));
 
         result
@@ -232,30 +378,104 @@ mod platform {
     pub(crate) unsafe extern "system" fn rtz_hook_wglGetProcAddress(
         lpsz_proc: *const u8,
     ) -> *const c_void {
-        let real_fn: WglGetProcAddressFn =
-            core::mem::transmute(resolve_export_ptr(IDX_WGL_GET_PROC_ADDRESS));
-        real_fn(lpsz_proc)
-    }
-
-    /// Hooked `wglSwapBuffers`: forwards to system OpenGL and records non-blocking frame ticks.
-    #[allow(non_snake_case)]
-    pub(crate) unsafe extern "system" fn rtz_hook_wglSwapBuffers(hdc: HDC) -> BOOL {
-        let real_fn: WglSwapBuffersFn =
-            core::mem::transmute(resolve_export_ptr(IDX_WGL_SWAP_BUFFERS));
-        let result = real_fn(hdc);
+        let Some(real_ptr) = resolve_typed_for_call(IDX_WGL_GET_PROC_ADDRESS) else {
+            return ptr::null();
+        };
+        let real_fn: WglGetProcAddressFn = core::mem::transmute(real_ptr.as_ptr());
+        let result = real_fn(lpsz_proc);
+        let _real_error = LastErrorGuard::capture();
 
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let loaded = global_config();
-            if !is_enabled(&loaded.config) {
-                return;
-            }
-            let frame = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-            if should_log_swap_tick(frame, loaded.config.swap_log_interval) {
-                logging::log(
-                    LogLevel::Info,
-                    &format!("wglSwapBuffers frame={frame} result={result}"),
-                );
-            }
+            dispatch_wgl_get_proc_address(
+                loaded,
+                || result as usize,
+                logging::ensure_startup_logged,
+            );
+        }));
+
+        result
+    }
+
+    /// Hooked `wglSwapBuffers`: forwards to system OpenGL, probes presenting context,
+    /// and records non-blocking successful frame ticks.
+    #[allow(non_snake_case)]
+    pub(crate) unsafe extern "system" fn rtz_hook_wglSwapBuffers(hdc: HDC) -> BOOL {
+        let Some(real_ptr) = resolve_typed_for_call(IDX_WGL_SWAP_BUFFERS) else {
+            return 0;
+        };
+        let real_fn: WglSwapBuffersFn = core::mem::transmute(real_ptr.as_ptr());
+        let result = real_fn(hdc);
+        let _real_error = LastErrorGuard::capture();
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let loaded = global_config();
+            dispatch_wgl_swap_buffers(
+                loaded,
+                || result,
+                logging::ensure_startup_logged,
+                |res| {
+                    if loaded.config.log_level != LogLevel::Off {
+                        logging::ensure_startup_logged();
+                    }
+                    let Some(frame) = SWAP_COUNTER.record(res != 0) else {
+                        return;
+                    };
+                    if loaded.config.log_level >= LogLevel::Info {
+                        if let Some(get_ctx_ptr) =
+                            try_resolve_export_ptr(IDX_WGL_GET_CURRENT_CONTEXT)
+                        {
+                            let get_current: WglGetCurrentContextFn =
+                                core::mem::transmute(get_ctx_ptr.as_ptr());
+                            let current = get_current();
+                            if !current.is_null() {
+                                let should_probe = tracker()
+                                    .lock()
+                                    .map(|mut guard| guard.record_presented(current as usize))
+                                    .unwrap_or(false);
+                                if should_probe {
+                                    probe_and_log_context("presenting", current as usize);
+                                }
+                            }
+                        }
+                    }
+                    if should_log_swap_tick(frame, loaded.config.swap_log_interval) {
+                        logging::log(
+                            LogLevel::Info,
+                            &format!("wglSwapBuffers frame={frame} result={res}"),
+                        );
+                    }
+                },
+            );
+        }));
+
+        result
+    }
+
+    /// Hooked `wglDeleteContext`: forwards to system OpenGL and evicts destroyed
+    /// handles so recycled `HGLRC` values are re-probed cleanly.
+    #[allow(non_snake_case)]
+    pub(crate) unsafe extern "system" fn rtz_hook_wglDeleteContext(hglrc: HGLRC) -> BOOL {
+        let Some(real_ptr) = resolve_typed_for_call(IDX_WGL_DELETE_CONTEXT) else {
+            return 0;
+        };
+        let real_fn: WglDeleteContextFn = core::mem::transmute(real_ptr.as_ptr());
+        let result = real_fn(hglrc);
+        let _real_error = LastErrorGuard::capture();
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let loaded = global_config();
+            dispatch_wgl_delete_context(
+                loaded,
+                hglrc as usize,
+                || result,
+                logging::ensure_startup_logged,
+                |id| {
+                    if let Ok(mut guard) = tracker().lock() {
+                        guard.evict(id);
+                    }
+                },
+            );
         }));
 
         result
@@ -264,7 +484,8 @@ mod platform {
 
 #[cfg(windows)]
 pub(crate) use platform::{
-    rtz_hook_wglGetProcAddress, rtz_hook_wglMakeCurrent, rtz_hook_wglSwapBuffers,
+    rtz_hook_wglDeleteContext, rtz_hook_wglGetProcAddress, rtz_hook_wglMakeCurrent,
+    rtz_hook_wglSwapBuffers,
 };
 
 #[cfg(not(windows))]
@@ -273,6 +494,17 @@ mod platform {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    fn loaded_cfg(enabled: bool, warning: Option<&str>) -> LoadedConfig {
+        LoadedConfig {
+            config: Config {
+                enabled,
+                ..Config::default()
+            },
+            warning: warning.map(str::to_owned),
+        }
+    }
 
     #[test]
     fn parses_standard_gl_version_strings() {
@@ -312,49 +544,104 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_bypasses_all_hook_callbacks() {
-        let mut ctx_called = false;
-        let res = dispatch_wgl_make_current(false, 0x1234, || 1, |_| ctx_called = true);
-        assert_eq!(res, 1);
-        assert!(!ctx_called);
+    fn kill_switch_bypasses_hooks_and_only_warns_when_warning_present() {
+        let clean_off = loaded_cfg(false, None);
+        let warn_off = loaded_cfg(false, Some("config.toml not found; rtZwift is disabled"));
 
-        let proc_res = dispatch_wgl_get_proc_address(false, || 0xDEAD_BEEF);
-        assert_eq!(proc_res, 0xDEAD_BEEF);
+        let mut warned = false;
+        let mut active = false;
+        assert_eq!(
+            dispatch_wgl_make_current(
+                &clean_off,
+                0x1234,
+                || 1,
+                || warned = true,
+                |_| active = true
+            ),
+            1
+        );
+        assert!(!warned);
+        assert!(!active);
 
-        let mut swap_called = false;
-        let swap_res = dispatch_wgl_swap_buffers(false, || 1, |_| swap_called = true);
-        assert_eq!(swap_res, 1);
-        assert!(!swap_called);
+        assert_eq!(
+            dispatch_wgl_swap_buffers(&warn_off, || 1, || warned = true, |_| active = true),
+            1
+        );
+        assert!(warned);
+        assert!(!active);
+
+        let mut delete_called = false;
+        assert_eq!(
+            dispatch_wgl_delete_context(
+                &clean_off,
+                0x1234,
+                || 1,
+                || panic!("no warning"),
+                |_| delete_called = true
+            ),
+            1
+        );
+        assert!(!delete_called);
+
+        let mut proc_warned = false;
+        assert_eq!(
+            dispatch_wgl_get_proc_address(&warn_off, || 0xDEAD_BEEF, || proc_warned = true),
+            0xDEAD_BEEF
+        );
+        assert!(proc_warned);
     }
 
     #[test]
-    fn enabled_hooks_invoke_callbacks_only_on_valid_context() {
-        let mut seen = None;
-        assert_eq!(
-            dispatch_wgl_make_current(true, 0xCAFE, || 1, |id| seen = Some(id)),
-            1
-        );
-        assert_eq!(seen, Some(0xCAFE));
+    fn context_tracker_handles_delete_reuse_and_capacity() {
+        let enabled = loaded_cfg(true, None);
+        let mut tracker = ContextTracker::new(2);
 
-        let mut null_called = false;
-        assert_eq!(
-            dispatch_wgl_make_current(true, 0, || 1, |_| null_called = true),
-            1
-        );
-        assert!(!null_called);
+        assert!(tracker.record_made_current(0x100));
+        assert!(!tracker.record_made_current(0x100));
+        assert!(tracker.record_presented(0x100));
+        assert!(!tracker.record_presented(0x100));
 
-        let mut fail_called = false;
-        assert_eq!(
-            dispatch_wgl_make_current(true, 0xCAFE, || 0, |_| fail_called = true),
-            0
-        );
-        assert!(!fail_called);
+        assert!(tracker.record_made_current(0x200));
+        assert!(tracker.record_presented(0x200));
 
-        let mut swap_result = None;
-        assert_eq!(
-            dispatch_wgl_swap_buffers(true, || 1, |r| swap_result = Some(r)),
-            1
+        // Capacity reached: third distinct handle is ignored.
+        assert!(!tracker.record_made_current(0x300));
+        assert!(!tracker.record_presented(0x300));
+
+        // Failed wglDeleteContext must NOT evict the handle.
+        dispatch_wgl_delete_context(
+            &enabled,
+            0x100,
+            || 0,
+            || panic!("enabled should not trigger disabled warning"),
+            |id| tracker.evict(id),
         );
-        assert_eq!(swap_result, Some(1));
+        assert!(!tracker.record_made_current(0x100));
+        assert!(!tracker.record_presented(0x100));
+
+        // Successful wglDeleteContext evicts from both sets, allowing handle reuse.
+        dispatch_wgl_delete_context(
+            &enabled,
+            0x100,
+            || 1,
+            || panic!("enabled should not trigger disabled warning"),
+            |id| tracker.evict(id),
+        );
+        assert!(tracker.record_made_current(0x100));
+        assert!(tracker.record_presented(0x100));
+    }
+
+    #[test]
+    fn swap_counter_counts_failures_separately_from_frame_one() {
+        let counter = SwapCounter::new();
+        assert_eq!(counter.record(false), None);
+        assert_eq!(counter.record(false), None);
+        assert_eq!(counter.failed_count(), 2);
+        assert_eq!(counter.successful_count(), 0);
+
+        assert_eq!(counter.record(true), Some(1));
+        assert_eq!(counter.record(true), Some(2));
+        assert_eq!(counter.successful_count(), 2);
+        assert_eq!(counter.failed_count(), 2);
     }
 }

@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+use std::process::Command;
+
 const MANIFEST_PATH: &str = "exports/opengl32_exports.txt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +134,8 @@ fn generate_rust_and_asm(entries: &[ExportEntry]) -> String {
         ("IDX_GL_GET_ERROR", "glGetError"),
         ("IDX_GL_GET_INTEGERV", "glGetIntegerv"),
         ("IDX_GL_GET_STRING", "glGetString"),
+        ("IDX_WGL_DELETE_CONTEXT", "wglDeleteContext"),
+        ("IDX_WGL_GET_CURRENT_CONTEXT", "wglGetCurrentContext"),
         ("IDX_WGL_GET_PROC_ADDRESS", "wglGetProcAddress"),
         ("IDX_WGL_MAKE_CURRENT", "wglMakeCurrent"),
         ("IDX_WGL_SWAP_BUFFERS", "wglSwapBuffers"),
@@ -148,8 +152,11 @@ fn generate_rust_and_asm(entries: &[ExportEntry]) -> String {
     asm.push_str(
         r#".text
 .p2align 4
+.seh_proc rtz_resolve_trampoline
 rtz_resolve_trampoline:
     sub rsp, 0x88
+    .seh_stackalloc 0x88
+    .seh_endprologue
     mov qword ptr [rsp + 0x20], rcx
     mov qword ptr [rsp + 0x28], rdx
     mov qword ptr [rsp + 0x30], r8
@@ -169,7 +176,8 @@ rtz_resolve_trampoline:
     mov rdx, qword ptr [rsp + 0x28]
     mov rcx, qword ptr [rsp + 0x20]
     add rsp, 0x88
-    jmp rax
+    rex64 jmp rax
+.seh_endproc
 "#,
     );
 
@@ -215,8 +223,42 @@ rtz_resolve_trampoline:
     rs
 }
 
+fn git_stdout(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn emit_git_sha() {
+    println!("cargo:rerun-if-env-changed=RTZ_GIT_SHA");
+    if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head_path}");
+        if let Ok(head_contents) = fs::read_to_string(&head_path) {
+            if let Some(symref) = head_contents.trim().strip_prefix("ref:") {
+                let ref_name = symref.trim();
+                if let Some(ref_path) = git_stdout(&["rev-parse", "--git-path", ref_name]) {
+                    println!("cargo:rerun-if-changed={ref_path}");
+                }
+            }
+        }
+    }
+
+    let sha = env::var("RTZ_GIT_SHA")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| git_stdout(&["rev-parse", "--short=12", "HEAD"]))
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=RTZ_GIT_SHA={sha}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed={MANIFEST_PATH}");
+    emit_git_sha();
 
     let raw = fs::read_to_string(MANIFEST_PATH)
         .unwrap_or_else(|e| panic!("Failed to read {MANIFEST_PATH}: {e}"));
