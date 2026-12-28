@@ -6,7 +6,7 @@ Record significant architectural choices for `rtZwift` here as numbered Markdown
 
 | ADR | Title | Status | Date |
 | :--- | :--- | :--- | :--- |
-| [0001](0001-export-forwarding.md) | Runtime x86_64 Export Forwarding, FFI Safety, and Module Lifetime | Proposed | 2026-12-28 |
+| [0001](0001-export-forwarding.md) | Runtime x86_64 Export Forwarding, FFI Safety, and Module Lifetime | Accepted | 2026-12-28 |
 
 ## Conventions
 

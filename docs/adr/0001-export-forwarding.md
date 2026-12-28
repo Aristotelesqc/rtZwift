@@ -1,6 +1,6 @@
 # ADR 0001: Runtime x86_64 Export Forwarding, FFI Safety, and Module Lifetime
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
 - **Related issues:** #1, #2
 
