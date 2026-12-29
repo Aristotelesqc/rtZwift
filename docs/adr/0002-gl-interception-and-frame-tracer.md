@@ -1,6 +1,6 @@
 # ADR 0002: OpenGL Interception Surface, Measured Coverage, and One-Shot Binary Frame Tracer
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related issues:** #1, #3, #4
 
@@ -31,7 +31,7 @@ Scoped strictly to PR 2a, ADR 0002 addresses five concrete technical requirement
     - Stencil & blend (4): `glStencilFunc`, `glStencilOp`, `glStencilMask`, `glBlendFunc`
     - Copies & legacy/state-mutating calls (6): `glCopyTexSubImage2D`, `glCopyTexImage2D`, `glBegin`, `glCallList`, `glCallLists`, `glPopAttrib`
     - Draws (2): `glDrawArrays`, `glDrawElements`
-  - **`glBegin` invariant:** OpenGL raises `GL_INVALID_OPERATION` for nearly all `glGet*` queries between `glBegin` and `glEnd`. A `glBegin` hook MUST NEVER call `glGet*`; it may only record a lightweight binary event or increment a counter.
+  - **`glBegin` and display-list invariant:** OpenGL raises `GL_INVALID_OPERATION` for nearly all `glGet*` queries between `glBegin` and `glEnd`, and `glCallList`/`glCallLists` are legal inside that block. The `glBegin`, `glCallList`, and `glCallLists` hooks MUST NEVER call `glGet*`; they may only record a lightweight binary event or increment a counter. After `glPopAttrib`, `glCallList`, or `glCallLists`, mark the traced state as unknown and query it again at the next hooked `glDrawArrays`, `glDrawElements`, or modern draw.
 - **Near-zero idle fast path (`HOT_HOOK_MASK`):** Gate interception work behind a single relaxed atomic bitmask `HOT_HOOK_MASK` holding **only active work bits** (`tracing`, `proof_active`). `enabled` is **not** a bit in the mask: when `enabled = false`, the mask is always `0`. When `HOT_HOOK_MASK == 0`, each warm GL 1.1 hook loads the cached pointer from `RTZ_DISPATCH_TABLE` and calls the real function directly with no mutex, allocation, or logging.
 - **`LastErrorGuard`, panic containment, and unresolved exports (extends ADR 0001 §5 to GL hooks):** Apply `LastErrorGuard` to cold lazy resolution, the WGL hooks, and all active proxy work done when `HOT_HOOK_MASK != 0`, but **never** on the warm GL 1.1 fast path. Proxy work in any hook runs inside `catch_unwind`; a panic disables tracing and proof passes for the remainder of the session and still forwards the host's call. If a GL 1.1 export cannot be resolved, its typed hook returns safely without calling anything (ADR 0001 §4). All other ADR 0001 invariants remain intact (`Option<NonNull<c_void>>` typed resolution, zero leaked internal symbols, `.pdata` `0x88` SEH unwind coverage, `+crt-static`).
 
@@ -76,7 +76,7 @@ Scoped strictly to PR 2a, ADR 0002 addresses five concrete technical requirement
   - `GL_PIXEL_PACK_BUFFER_BINDING` (forced to `0`), the read framebuffer binding, and that framebuffer's `GL_READ_BUFFER`;
   - all 8 pixel-pack parameters: `GL_PACK_ALIGNMENT`, `GL_PACK_ROW_LENGTH`, `GL_PACK_IMAGE_HEIGHT`, `GL_PACK_SKIP_PIXELS`, `GL_PACK_SKIP_ROWS`, `GL_PACK_SKIP_IMAGES`, `GL_PACK_SWAP_BYTES`, and `GL_PACK_LSB_FIRST`;
   - `GL_CLAMP_READ_COLOR` (forced to `GL_FALSE`) and Compatibility pixel-transfer state (scale, bias, `GL_MAP_COLOR`, and `GL_MAP_STENCIL`).
-  - **Multisampled sources:** Never call `glReadPixels` while the read framebuffer has `GL_SAMPLE_BUFFERS > 0`. Resolve color into a proxy-owned single-sample target first. Record multisampled depth samples as unavailable until the depth-resolve ADR exists.
+  - **Multisampled sources:** Never call `glReadPixels` while the read framebuffer has `GL_SAMPLE_BUFFERS > 0`. Resolve color into a proxy-owned single-sample target first. Record multisampled depth samples as unavailable until the depth-resolve ADR exists. The resolve must save, neutralize, and restore everything it touches: the draw framebuffer binding, `GL_SCISSOR_TEST` for index 0 (`glDisablei`, so other indices are untouched), `GL_FRAMEBUFFER_SRGB`, and any texture binding or pixel-unpack state used to create the target. While host conditional rendering is active, skip the resolve and record the sample as unavailable.
   - **Pre-validation:** Validate proxy GL calls beforehand so no proxy-caused GL error is ever left queued for the host (never drain `glGetError()` in production paths).
 - **Non-stalling GPU timing via `GL_TIMESTAMP`:** Use `glQueryCounter(..., GL_TIMESTAMP)` pairs in an `N >= 4` ring buffer — **never** `GL_TIME_ELAPSED`, avoiding `0x502` (`GL_INVALID_OPERATION`) collisions with host queries. Force `GL_QUERY_BUFFER_BINDING = 0` when reading results (`GL_QUERY_RESULT_AVAILABLE != 0`), recording missed samples and timing coverage.
 - **Privacy and off-thread trace output:** Record fixed-size binary events during `Capturing`. In `Finalizing`, hand the complete buffer to the background worker thread in one message so all text formatting and `src/logging.rs::scrub_pii` scrubbing run off the render thread into a dedicated trace file (independent of the 256-line `rtzwift.log` queue).
