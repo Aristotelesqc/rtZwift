@@ -110,6 +110,31 @@ mod tests {
             "wglGetProcAddress",
             "wglMakeCurrent",
             "wglSwapBuffers",
+            "wglSwapLayerBuffers",
+            "wglSwapMultipleBuffers",
+            "glBegin",
+            "glBlendFunc",
+            "glCallList",
+            "glCallLists",
+            "glClear",
+            "glClearDepth",
+            "glCopyTexImage2D",
+            "glCopyTexSubImage2D",
+            "glDepthFunc",
+            "glDepthMask",
+            "glDepthRange",
+            "glDisable",
+            "glDrawArrays",
+            "glDrawBuffer",
+            "glDrawElements",
+            "glEnable",
+            "glPopAttrib",
+            "glReadBuffer",
+            "glScissor",
+            "glStencilFunc",
+            "glStencilMask",
+            "glStencilOp",
+            "glViewport",
         ] {
             assert!(
                 hooked_in_manifest.contains(&required),
@@ -120,22 +145,65 @@ mod tests {
                 "Expected '{required}' in HOOKED_EXPORTS"
             );
         }
+        assert_eq!(hooked_in_manifest.len(), 29);
         assert_eq!(hooked_in_manifest.len(), HOOKED_EXPORTS.len());
     }
 
     #[test]
     fn internal_index_constants_match_export_names() {
-        assert_eq!(EXPORT_NAMES[IDX_GL_GET_ERROR], "glGetError");
-        assert_eq!(EXPORT_NAMES[IDX_GL_GET_INTEGERV], "glGetIntegerv");
-        assert_eq!(EXPORT_NAMES[IDX_GL_GET_STRING], "glGetString");
-        assert_eq!(EXPORT_NAMES[IDX_WGL_DELETE_CONTEXT], "wglDeleteContext");
-        assert_eq!(
-            EXPORT_NAMES[IDX_WGL_GET_CURRENT_CONTEXT],
-            "wglGetCurrentContext"
-        );
-        assert_eq!(EXPORT_NAMES[IDX_WGL_GET_PROC_ADDRESS], "wglGetProcAddress");
-        assert_eq!(EXPORT_NAMES[IDX_WGL_MAKE_CURRENT], "wglMakeCurrent");
-        assert_eq!(EXPORT_NAMES[IDX_WGL_SWAP_BUFFERS], "wglSwapBuffers");
+        for (idx, expected) in [
+            (IDX_GL_BEGIN, "glBegin"),
+            (IDX_GL_BIND_TEXTURE, "glBindTexture"),
+            (IDX_GL_BLEND_FUNC, "glBlendFunc"),
+            (IDX_GL_CALL_LIST, "glCallList"),
+            (IDX_GL_CALL_LISTS, "glCallLists"),
+            (IDX_GL_CLEAR, "glClear"),
+            (IDX_GL_CLEAR_DEPTH, "glClearDepth"),
+            (IDX_GL_COPY_TEX_IMAGE_2D, "glCopyTexImage2D"),
+            (IDX_GL_COPY_TEX_SUB_IMAGE_2D, "glCopyTexSubImage2D"),
+            (IDX_GL_DELETE_TEXTURES, "glDeleteTextures"),
+            (IDX_GL_DEPTH_FUNC, "glDepthFunc"),
+            (IDX_GL_DEPTH_MASK, "glDepthMask"),
+            (IDX_GL_DEPTH_RANGE, "glDepthRange"),
+            (IDX_GL_DISABLE, "glDisable"),
+            (IDX_GL_DRAW_ARRAYS, "glDrawArrays"),
+            (IDX_GL_DRAW_BUFFER, "glDrawBuffer"),
+            (IDX_GL_DRAW_ELEMENTS, "glDrawElements"),
+            (IDX_GL_ENABLE, "glEnable"),
+            (IDX_GL_GEN_TEXTURES, "glGenTextures"),
+            (IDX_GL_GET_BOOLEANV, "glGetBooleanv"),
+            (IDX_GL_GET_ERROR, "glGetError"),
+            (IDX_GL_GET_FLOATV, "glGetFloatv"),
+            (IDX_GL_GET_INTEGERV, "glGetIntegerv"),
+            (IDX_GL_GET_STRING, "glGetString"),
+            (IDX_GL_GET_TEX_LEVEL_PARAMETERIV, "glGetTexLevelParameteriv"),
+            (IDX_GL_IS_ENABLED, "glIsEnabled"),
+            (IDX_GL_PIXEL_STOREI, "glPixelStorei"),
+            (IDX_GL_PIXEL_TRANSFERF, "glPixelTransferf"),
+            (IDX_GL_PIXEL_TRANSFERI, "glPixelTransferi"),
+            (IDX_GL_POP_ATTRIB, "glPopAttrib"),
+            (IDX_GL_READ_BUFFER, "glReadBuffer"),
+            (IDX_GL_READ_PIXELS, "glReadPixels"),
+            (IDX_GL_SCISSOR, "glScissor"),
+            (IDX_GL_STENCIL_FUNC, "glStencilFunc"),
+            (IDX_GL_STENCIL_MASK, "glStencilMask"),
+            (IDX_GL_STENCIL_OP, "glStencilOp"),
+            (IDX_GL_TEX_IMAGE_2D, "glTexImage2D"),
+            (IDX_GL_VIEWPORT, "glViewport"),
+            (IDX_WGL_DELETE_CONTEXT, "wglDeleteContext"),
+            (IDX_WGL_GET_CURRENT_CONTEXT, "wglGetCurrentContext"),
+            (IDX_WGL_GET_CURRENT_DC, "wglGetCurrentDC"),
+            (IDX_WGL_GET_PROC_ADDRESS, "wglGetProcAddress"),
+            (IDX_WGL_MAKE_CURRENT, "wglMakeCurrent"),
+            (IDX_WGL_SWAP_BUFFERS, "wglSwapBuffers"),
+            (IDX_WGL_SWAP_LAYER_BUFFERS, "wglSwapLayerBuffers"),
+            (IDX_WGL_SWAP_MULTIPLE_BUFFERS, "wglSwapMultipleBuffers"),
+        ] {
+            assert_eq!(EXPORT_NAMES[idx], expected);
+        }
+        assert!(IS_HOOKED[IDX_GL_ENABLE]);
+        assert!(IS_HOOKED[IDX_WGL_SWAP_LAYER_BUFFERS]);
+        assert!(!IS_HOOKED[IDX_GL_GET_STRING]);
     }
 
     #[test]

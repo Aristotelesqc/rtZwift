@@ -163,12 +163,47 @@ WGL_FORWARDING_SCRIPT = textwrap.dedent(
     gl.wglDeleteContext.restype = w.BOOL
     gl.wglSwapBuffers.argtypes = [w.HDC]
     gl.wglSwapBuffers.restype = w.BOOL
+    gl.wglSwapLayerBuffers.argtypes = [w.HDC, w.DWORD]
+    gl.wglSwapLayerBuffers.restype = w.BOOL
+    gl.wglSwapMultipleBuffers.argtypes = [w.UINT, c.c_void_p]
+    gl.wglSwapMultipleBuffers.restype = w.DWORD
     gl.glClearColor.argtypes = [c.c_float, c.c_float, c.c_float, c.c_float]
     gl.glClearColor.restype = None
     gl.glGetFloatv.argtypes = [c.c_uint, c.POINTER(c.c_float)]
     gl.glGetFloatv.restype = None
     gl.glGetError.argtypes = []
     gl.glGetError.restype = c.c_uint
+    gl.glEnable.argtypes = [c.c_uint]
+    gl.glDisable.argtypes = [c.c_uint]
+    gl.glViewport.argtypes = [c.c_int, c.c_int, c.c_int, c.c_int]
+    gl.glScissor.argtypes = [c.c_int, c.c_int, c.c_int, c.c_int]
+    gl.glClear.argtypes = [c.c_uint]
+    gl.glDepthFunc.argtypes = [c.c_uint]
+    gl.glDepthMask.argtypes = [c.c_ubyte]
+    gl.glDepthRange.argtypes = [c.c_double, c.c_double]
+    gl.glClearDepth.argtypes = [c.c_double]
+    gl.glReadBuffer.argtypes = [c.c_uint]
+    gl.glDrawBuffer.argtypes = [c.c_uint]
+    gl.glStencilFunc.argtypes = [c.c_uint, c.c_int, c.c_uint]
+    gl.glStencilOp.argtypes = [c.c_uint, c.c_uint, c.c_uint]
+    gl.glStencilMask.argtypes = [c.c_uint]
+    gl.glBlendFunc.argtypes = [c.c_uint, c.c_uint]
+    gl.glGenTextures.argtypes = [c.c_int, c.POINTER(c.c_uint)]
+    gl.glBindTexture.argtypes = [c.c_uint, c.c_uint]
+    gl.glDeleteTextures.argtypes = [c.c_int, c.POINTER(c.c_uint)]
+    gl.glCopyTexImage2D.argtypes = [c.c_uint, c.c_int, c.c_uint, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int]
+    gl.glCopyTexSubImage2D.argtypes = [c.c_uint, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int]
+    gl.glBegin.argtypes = [c.c_uint]
+    gl.glEnd.argtypes = []
+    gl.glNewList.argtypes = [c.c_uint, c.c_uint]
+    gl.glEndList.argtypes = []
+    gl.glCallList.argtypes = [c.c_uint]
+    gl.glCallLists.argtypes = [c.c_int, c.c_uint, c.c_void_p]
+    gl.glDeleteLists.argtypes = [c.c_uint, c.c_int]
+    gl.glPushAttrib.argtypes = [c.c_uint]
+    gl.glPopAttrib.argtypes = []
+    gl.glDrawArrays.argtypes = [c.c_uint, c.c_int, c.c_int]
+    gl.glDrawElements.argtypes = [c.c_uint, c.c_int, c.c_uint, c.c_void_p]
 
     hwnd = user32.CreateWindowExW(0, "STATIC", "rtz-test", 0, 0, 0, 64, 64, None, None, None, None)
     assert hwnd, f"CreateWindowExW failed: {c.get_last_error()}"
@@ -182,6 +217,7 @@ WGL_FORWARDING_SCRIPT = textwrap.dedent(
     pfd.iPixelType = 0
     pfd.cColorBits = 32
     pfd.cDepthBits = 24
+    pfd.cStencilBits = 8
 
     pf = gdi32.ChoosePixelFormat(hdc, c.byref(pfd))
     assert pf != 0, "ChoosePixelFormat failed"
@@ -201,12 +237,177 @@ WGL_FORWARDING_SCRIPT = textwrap.dedent(
         err = gl.glGetError()
         assert err == 0, f"attempt {attempt}: glGetError() = {err}"
 
+    # Exercise all 23 promoted GL 1.1 hooks under GDI 1.1.
+    gl.glPushAttrib(0x000FFFFF)  # GL_ALL_ATTRIB_BITS
+    gl.glEnable(0x0B71)          # GL_DEPTH_TEST
+    gl.glViewport(0, 0, 64, 64)
+    gl.glScissor(0, 0, 64, 64)
+    gl.glDepthFunc(0x0201)       # GL_LESS
+    gl.glDepthMask(1)
+    gl.glDepthRange(0.0, 1.0)
+    gl.glClearDepth(1.0)
+    gl.glReadBuffer(0x0405)      # GL_BACK
+    gl.glDrawBuffer(0x0405)      # GL_BACK
+    gl.glStencilFunc(0x0207, 0, 0xFF)
+    gl.glStencilOp(0x1E00, 0x1E00, 0x1E00)
+    gl.glStencilMask(0xFF)
+    gl.glBlendFunc(1, 0)         # GL_ONE, GL_ZERO
+    gl.glClear(0x4000 | 0x0100)  # COLOR | DEPTH
+
+    tex = c.c_uint(0)
+    gl.glGenTextures(1, c.byref(tex))
+    gl.glBindTexture(0x0DE1, tex.value)
+    gl.glCopyTexImage2D(0x0DE1, 0, 0x1908, 0, 0, 16, 16, 0)
+    gl.glCopyTexSubImage2D(0x0DE1, 0, 0, 0, 0, 0, 8, 8)
+    gl.glBindTexture(0x0DE1, 0)
+    gl.glDeleteTextures(1, c.byref(tex))
+
+    gl.glNewList(1, 0x1300)      # GL_COMPILE
+    gl.glEndList()
+    gl.glCallList(1)
+    list_ids = (c.c_int * 1)(1)
+    gl.glCallLists(1, 0x1404, list_ids)  # GL_INT
+    gl.glDeleteLists(1, 1)
+
+    gl.glBegin(0x0004)           # GL_TRIANGLES
+    gl.glEnd()
+    gl.glDrawArrays(0x0004, 0, 0)
+    gl.glDrawElements(0x0004, 0, 0x1403, None)  # GL_UNSIGNED_SHORT
+    gl.glDisable(0x0B71)
+    gl.glPopAttrib()
+    err = gl.glGetError()
+    assert err == 0, f"promoted GL 1.1 hooks left glGetError() = {err}"
+
     assert gl.wglSwapBuffers(hdc) != 0, "wglSwapBuffers failed"
+    assert gl.wglSwapLayerBuffers(hdc, 1) != 0, "wglSwapLayerBuffers(WGL_SWAP_MAIN_PLANE) failed"
+    # Exercise wglSwapMultipleBuffers twice to verify warning is logged once.
+    gl.wglSwapMultipleBuffers(0, None)
+    gl.wglSwapMultipleBuffers(0, None)
     assert gl.wglMakeCurrent(None, None) != 0, "release context failed"
     assert gl.wglDeleteContext(hglrc) != 0, "wglDeleteContext failed"
     user32.ReleaseDC(hwnd, hdc)
     user32.DestroyWindow(hwnd)
     time.sleep(0.25)
+    print("OK")
+    """
+)
+
+TRACE_FRAME_SCRIPT = textwrap.dedent(
+    """
+    import ctypes as c
+    from ctypes import wintypes as w
+    import sys
+    import time
+
+    class PIXELFORMATDESCRIPTOR(c.Structure):
+        _fields_ = [
+            ("nSize", w.WORD),
+            ("nVersion", w.WORD),
+            ("dwFlags", w.DWORD),
+            ("iPixelType", c.c_ubyte),
+            ("cColorBits", c.c_ubyte),
+            ("cRedBits", c.c_ubyte),
+            ("cRedShift", c.c_ubyte),
+            ("cGreenBits", c.c_ubyte),
+            ("cGreenShift", c.c_ubyte),
+            ("cBlueBits", c.c_ubyte),
+            ("cBlueShift", c.c_ubyte),
+            ("cAlphaBits", c.c_ubyte),
+            ("cAlphaShift", c.c_ubyte),
+            ("cAccumBits", c.c_ubyte),
+            ("cAccumRedBits", c.c_ubyte),
+            ("cAccumGreenBits", c.c_ubyte),
+            ("cAccumBlueBits", c.c_ubyte),
+            ("cAccumAlphaBits", c.c_ubyte),
+            ("cDepthBits", c.c_ubyte),
+            ("cStencilBits", c.c_ubyte),
+            ("cAuxBuffers", c.c_ubyte),
+            ("iLayerType", c.c_ubyte),
+            ("bReserved", c.c_ubyte),
+            ("dwLayerMask", w.DWORD),
+            ("dwVisibleMask", w.DWORD),
+            ("dwDamageMask", w.DWORD),
+        ]
+
+    user32 = c.WinDLL("user32", use_last_error=True)
+    gdi32 = c.WinDLL("gdi32", use_last_error=True)
+    gl = c.WinDLL(sys.argv[1], use_last_error=True)
+
+    user32.CreateWindowExW.restype = w.HWND
+    user32.CreateWindowExW.argtypes = [
+        w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
+        c.c_int, c.c_int, c.c_int, c.c_int,
+        w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p,
+    ]
+    user32.GetDC.argtypes = [w.HWND]
+    user32.GetDC.restype = w.HDC
+    user32.ReleaseDC.argtypes = [w.HWND, w.HDC]
+    user32.DestroyWindow.argtypes = [w.HWND]
+
+    gdi32.ChoosePixelFormat.argtypes = [w.HDC, c.POINTER(PIXELFORMATDESCRIPTOR)]
+    gdi32.ChoosePixelFormat.restype = c.c_int
+    gdi32.SetPixelFormat.argtypes = [w.HDC, c.c_int, c.POINTER(PIXELFORMATDESCRIPTOR)]
+    gdi32.SetPixelFormat.restype = w.BOOL
+
+    gl.wglCreateContext.argtypes = [w.HDC]
+    gl.wglCreateContext.restype = c.c_void_p
+    gl.wglMakeCurrent.argtypes = [w.HDC, c.c_void_p]
+    gl.wglMakeCurrent.restype = w.BOOL
+    gl.wglDeleteContext.argtypes = [c.c_void_p]
+    gl.wglDeleteContext.restype = w.BOOL
+    gl.wglSwapBuffers.argtypes = [w.HDC]
+    gl.wglSwapBuffers.restype = w.BOOL
+    gl.glGetError.argtypes = []
+    gl.glGetError.restype = c.c_uint
+    gl.glEnable.argtypes = [c.c_uint]
+    gl.glDisable.argtypes = [c.c_uint]
+    gl.glViewport.argtypes = [c.c_int, c.c_int, c.c_int, c.c_int]
+    gl.glClear.argtypes = [c.c_uint]
+    gl.glBegin.argtypes = [c.c_uint]
+    gl.glEnd.argtypes = []
+    gl.glPushAttrib.argtypes = [c.c_uint]
+    gl.glPopAttrib.argtypes = []
+    gl.glDrawArrays.argtypes = [c.c_uint, c.c_int, c.c_int]
+
+    hwnd = user32.CreateWindowExW(0, "STATIC", "rtz-trace", 0, 0, 0, 64, 64, None, None, None, None)
+    assert hwnd
+    hdc = user32.GetDC(hwnd)
+    assert hdc
+
+    pfd = PIXELFORMATDESCRIPTOR()
+    pfd.nSize = c.sizeof(pfd)
+    pfd.nVersion = 1
+    pfd.dwFlags = 0x00000004 | 0x00000020 | 0x00000001
+    pfd.iPixelType = 0
+    pfd.cColorBits = 32
+    pfd.cDepthBits = 24
+    pf = gdi32.ChoosePixelFormat(hdc, c.byref(pfd))
+    assert pf != 0 and gdi32.SetPixelFormat(hdc, pf, c.byref(pfd)) != 0
+
+    hglrc = gl.wglCreateContext(hdc)
+    assert hglrc and gl.wglMakeCurrent(hdc, hglrc) != 0
+
+    # Swap 1 arms and starts capturing frame 1.
+    assert gl.wglSwapBuffers(hdc) != 0
+    gl.glPushAttrib(0x000FFFFF)
+    gl.glViewport(0, 0, 64, 64)
+    gl.glEnable(0x0B71)
+    gl.glClear(0x4000)
+    gl.glBegin(0x0004)
+    gl.glEnd()
+    gl.glDrawArrays(0x0004, 0, 0)
+    gl.glDisable(0x0B71)
+    gl.glPopAttrib()
+    err = gl.glGetError()
+    assert err == 0, f"trace frame left glGetError() = {err}"
+
+    # Swap 2 finalizes frame 1 and submits trace to background TraceWriter.
+    assert gl.wglSwapBuffers(hdc) != 0
+    assert gl.wglMakeCurrent(None, None) != 0
+    assert gl.wglDeleteContext(hglrc) != 0
+    user32.ReleaseDC(hwnd, hdc)
+    user32.DestroyWindow(hwnd)
+    time.sleep(0.4)
     print("OK")
     """
 )
@@ -327,7 +528,7 @@ def main(argv: list[str]) -> int:
         print("OK: dynamic LoadLibraryW -> wglSwapBuffers -> FreeLibrary survived")
 
         # 4. Multi-argument forwarding and real WGL context lifecycle
-        wgl_dir = make_case_dir(root, "wgl", proxy_dll, b"enabled = true\n")
+        wgl_dir = make_case_dir(root, "wgl", proxy_dll, b"enabled = true\nswap_log_interval = 1\n")
         wgl_proc = run_child(WGL_FORWARDING_SCRIPT, [str(wgl_dir / "opengl32.dll")], cwd=wgl_dir)
         assert wgl_proc.returncode == 0, (
             f"WGL forwarding test failed (rc={wgl_proc.returncode}): {wgl_proc.stderr}"
@@ -338,8 +539,41 @@ def main(argv: list[str]) -> int:
         assert "GL context (made current)" in wgl_log, wgl_log
         assert "GL context (presenting)" in wgl_log, wgl_log
         assert "wglSwapBuffers frame=1 result=1" in wgl_log, wgl_log
+        assert "wglSwapLayerBuffers frame=2 result=1" in wgl_log, wgl_log
+        assert wgl_log.count("wglSwapMultipleBuffers called; multi-buffer presentation is unsupported") == 1, wgl_log
         sha_note = f", verified SHA={expected_sha}" if expected_sha else ""
-        print(f"OK: WGL context lifecycle + glClearColor/glGetFloatv cold/warm forwarding{sha_note}")
+        print(f"OK: WGL lifecycle + 23 GL 1.1 hooks + wglSwapLayer/MultipleBuffers{sha_note}")
+
+        # 5. Deterministic one-shot frame trace (trace_on_frame = 1)
+        trace_dir = make_case_dir(root, "trace_f1", proxy_dll, b"enabled = true\ntrace_on_frame = 1\n")
+        trace_proc = run_child(TRACE_FRAME_SCRIPT, [str(trace_dir / "opengl32.dll")], cwd=trace_dir)
+        assert trace_proc.returncode == 0, (
+            f"trace_on_frame=1 test failed (rc={trace_proc.returncode}): {trace_proc.stderr}"
+        )
+        trace_path = trace_dir / "rtzwift-frame-trace-f1.txt"
+        trace_text = wait_and_read_log(trace_path)
+        assert trace_text is not None, "trace_on_frame=1 must produce rtzwift-frame-trace-f1.txt"
+        assert "# rtZwift frame trace" in trace_text, trace_text
+        check_sha("trace_f1", trace_text)
+        for marker in (
+            "[initial_snapshot]",
+            "[events]",
+            "[coverage]",
+            "unhooked_gl11_count=",
+            "unwrapped_wgl_proc_count=",
+            "Viewport",
+            "Enable",
+            "Clear",
+            "BeginPrimitive",
+            "PopAttrib",
+            "DrawArrays",
+        ):
+            assert marker in trace_text, f"trace missing {marker!r}: {trace_text}"
+        user = os.environ.get("USERNAME", "")
+        if len(user) >= 4:
+            assert user.lower() not in trace_text.lower(), f"trace leaked username: {trace_text}"
+        assert "c:\\users\\" not in trace_text.lower(), f"trace leaked user path: {trace_text}"
+        print(f"OK: trace_on_frame=1 off-thread trace file + zero GL errors + PII scrub{sha_note}")
 
     return 0
 

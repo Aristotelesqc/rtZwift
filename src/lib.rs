@@ -1,14 +1,18 @@
 //! rtZwift — standalone Rust `opengl32.dll` proxy and rendering pipeline.
 //!
-//! Milestone 1 implements a passthrough proxy with directory-independent export
-//! forwarding, a fail-closed `config.toml` loader with an `enabled` kill-switch,
-//! non-blocking PII-scrubbed diagnostics, and lightweight WGL context hooks.
+//! Milestone 1 & 2a implement directory-independent export forwarding (ADR 0001),
+//! a fail-closed `config.toml` loader with an `enabled` kill-switch, non-blocking
+//! PII-scrubbed diagnostics, per-context modern GL dispatch, measured coverage,
+//! and a one-shot binary frame tracer (ADR 0002).
 
 pub mod config;
 pub mod exports;
+pub mod gl_dispatch;
 pub mod hooks;
 pub mod logging;
 pub mod system_gl;
+pub mod trace_writer;
+pub mod tracer;
 
 #[cfg(windows)]
 mod dll_entry {

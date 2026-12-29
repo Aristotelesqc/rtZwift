@@ -4,12 +4,11 @@
 # Fail-closed default: when this file is missing, unreadable, non-UTF-8
 # (including PowerShell 5.1 UTF-16), or malformed, rtZwift disables all custom
 # hooks (`enabled = false`). This shipped file explicitly opts in (`true`) so
-# Milestone 1 native diagnostic runs immediately capture context and swap logs.
+# diagnostic runs immediately capture context and swap logs.
 
 # Non-optional kill-switch: set to false to bypass all rtZwift hooks
 # and fall back to stock OpenGL passthrough without removing opengl32.dll.
-# Milestone 1 caches this file once at startup; restart the host process after
-# changing `enabled` or any other setting (live hot-reload lands in Milestone 3).
+# Changing `enabled` from false to true requires restarting the host process.
 enabled = true
 
 # Logging verbosity: "off", "error", "warn", "info", or "debug".
@@ -21,3 +20,15 @@ log_level = "info"
 # Log a wglSwapBuffers frame tick every N successful frames (frame 1 is always
 # logged; 600 frames is approximately 10 seconds at 60 fps; set 0 for frame 1 only).
 swap_log_interval = 600
+
+# Optional one-shot frame tracer hotkey ("" or "none" disables hotkey polling).
+# Defaults to "" because Zwift already binds F9 (video capture) and F10
+# (screenshot). Supported names: F1-F24, INSERT, HOME, END, PAUSE, SCROLLLOCK,
+# PRINTSCREEN, NUMPAD0-NUMPAD9. Polled on rising edge only while the presenting
+# window is in the foreground. Invalid values fail closed to disabled.
+trace_hotkey = ""
+
+# Optional deterministic one-shot frame trace trigger for automated tests.
+# 0 = off (default). N >= 1 captures successful presenting frame N once.
+# Invalid values fail closed to 0 (off).
+trace_on_frame = 0

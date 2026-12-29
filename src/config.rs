@@ -32,10 +32,52 @@ impl fmt::Display for LogLevel {
     }
 }
 
+/// Error returned when `trace_hotkey` does not match a supported key name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidHotkey;
+
+/// Parses a `trace_hotkey` name into an optional Windows virtual-key code.
+///
+/// `""` and `"none"` (case-insensitive) return `Ok(None)`. Unknown names
+/// return `Err(InvalidHotkey)` so callers fail closed to disabled without
+/// echoing raw input.
+pub fn parse_trace_hotkey(raw: &str) -> Result<Option<u16>, InvalidHotkey> {
+    let key = raw.trim();
+    if key.is_empty() || key.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let upper = key.to_ascii_uppercase();
+    if let Some(num_str) = upper.strip_prefix('F') {
+        if let Ok(n) = num_str.parse::<u16>() {
+            if (1..=24).contains(&n) {
+                return Ok(Some(0x70 + (n - 1)));
+            }
+        }
+        return Err(InvalidHotkey);
+    }
+    if let Some(num_str) = upper.strip_prefix("NUMPAD") {
+        if let Ok(n) = num_str.parse::<u16>() {
+            if n <= 9 {
+                return Ok(Some(0x60 + n));
+            }
+        }
+        return Err(InvalidHotkey);
+    }
+    match upper.as_str() {
+        "PAUSE" => Ok(Some(0x13)),
+        "PRINTSCREEN" => Ok(Some(0x2C)),
+        "INSERT" => Ok(Some(0x2D)),
+        "END" => Ok(Some(0x23)),
+        "HOME" => Ok(Some(0x24)),
+        "SCROLLLOCK" => Ok(Some(0x91)),
+        _ => Err(InvalidHotkey),
+    }
+}
+
 /// Runtime proxy configuration loaded from `config.toml` beside the DLL.
 ///
-/// Defaults fail closed (`enabled: false`). Milestone 1 caches the loaded
-/// configuration until the host process restarts.
+/// Defaults fail closed (`enabled: false`). Changing `enabled` from `false` to
+/// `true` requires restarting the host process.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -46,6 +88,12 @@ pub struct Config {
     /// Interval (in successful frames) between `wglSwapBuffers` diagnostic ticks.
     /// Frame 1 is always logged when logging is active; `0` logs only frame 1.
     pub swap_log_interval: u64,
+    /// Optional hotkey name for one-shot frame tracing (default `""` = disabled;
+    /// Zwift binds `F9` to video capture and `F10` to screenshot).
+    pub trace_hotkey: String,
+    /// Optional deterministic frame trace trigger (`0` = off; `N >= 1` = capture
+    /// successful presenting frame `N`).
+    pub trace_on_frame: u64,
 }
 
 impl Default for Config {
@@ -54,7 +102,17 @@ impl Default for Config {
             enabled: false,
             log_level: LogLevel::Info,
             swap_log_interval: 600,
+            trace_hotkey: String::new(),
+            trace_on_frame: 0,
         }
+    }
+}
+
+impl Config {
+    /// Returns the validated Windows virtual-key code for `trace_hotkey`, or
+    /// `None` if disabled or invalid.
+    pub fn trace_hotkey_vk(&self) -> Option<u16> {
+        parse_trace_hotkey(&self.trace_hotkey).ok().flatten()
     }
 }
 
@@ -105,10 +163,28 @@ pub fn parse_config_str(toml_str: &str) -> LoadedConfig {
             None => problems.push("swap_log_interval is invalid; using the default"),
         }
     }
-    if table
-        .keys()
-        .any(|k| !matches!(k.as_str(), "enabled" | "log_level" | "swap_log_interval"))
-    {
+    if let Some(value) = table.get("trace_hotkey") {
+        match value.as_str() {
+            Some(raw_key) => match parse_trace_hotkey(raw_key) {
+                Ok(Some(_)) => config.trace_hotkey = raw_key.trim().to_owned(),
+                Ok(None) => config.trace_hotkey.clear(),
+                Err(InvalidHotkey) => problems.push("trace_hotkey is invalid; hotkey disabled"),
+            },
+            None => problems.push("trace_hotkey is invalid; hotkey disabled"),
+        }
+    }
+    if let Some(value) = table.get("trace_on_frame") {
+        match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
+            Some(frame) => config.trace_on_frame = frame,
+            None => problems.push("trace_on_frame is invalid; frame trace disabled"),
+        }
+    }
+    if table.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "enabled" | "log_level" | "swap_log_interval" | "trace_hotkey" | "trace_on_frame"
+        )
+    }) {
         problems.push("unknown setting ignored");
     }
 
@@ -169,13 +245,17 @@ mod tests {
 
     #[test]
     fn default_config_fails_closed() {
+        let cfg = Config::default();
         assert!(
-            !Config::default().enabled,
+            !cfg.enabled,
             "code default must fail closed when config.toml is absent or invalid"
         );
-        assert!(!is_enabled(&Config::default()));
-        assert_eq!(Config::default().log_level, LogLevel::Info);
-        assert_eq!(Config::default().swap_log_interval, 600);
+        assert!(!is_enabled(&cfg));
+        assert_eq!(cfg.log_level, LogLevel::Info);
+        assert_eq!(cfg.swap_log_interval, 600);
+        assert_eq!(cfg.trace_hotkey, "");
+        assert_eq!(cfg.trace_hotkey_vk(), None);
+        assert_eq!(cfg.trace_on_frame, 0);
     }
 
     #[test]
@@ -188,6 +268,45 @@ mod tests {
         );
         assert_eq!(loaded.config.log_level, LogLevel::Info);
         assert_eq!(loaded.config.swap_log_interval, 600);
+        assert_eq!(loaded.config.trace_hotkey, "");
+        assert_eq!(loaded.config.trace_on_frame, 0);
+    }
+
+    #[test]
+    fn trace_settings_parse_valid_values_and_fail_closed_on_invalid() {
+        assert_eq!(parse_trace_hotkey(""), Ok(None));
+        assert_eq!(parse_trace_hotkey("none"), Ok(None));
+        assert_eq!(parse_trace_hotkey("F1"), Ok(Some(0x70)));
+        assert_eq!(parse_trace_hotkey("f12"), Ok(Some(0x7B)));
+        assert_eq!(parse_trace_hotkey("F24"), Ok(Some(0x87)));
+        assert_eq!(parse_trace_hotkey("Insert"), Ok(Some(0x2D)));
+        assert_eq!(parse_trace_hotkey("NUMPAD5"), Ok(Some(0x65)));
+        assert!(parse_trace_hotkey("F0").is_err());
+        assert!(parse_trace_hotkey("F25").is_err());
+        assert!(parse_trace_hotkey("BOGUS_KEY").is_err());
+
+        let valid = parse_config_str("enabled = true\ntrace_hotkey = \"F8\"\ntrace_on_frame = 3\n");
+        assert!(valid.warning.is_none());
+        assert_eq!(valid.config.trace_hotkey_vk(), Some(0x77));
+        assert_eq!(valid.config.trace_on_frame, 3);
+
+        let invalid = parse_config_str(
+            "enabled = true\ntrace_hotkey = \"SECRET_BAD_KEY\"\ntrace_on_frame = -5\n",
+        );
+        assert!(invalid.config.enabled);
+        assert_eq!(invalid.config.trace_hotkey, "");
+        assert_eq!(invalid.config.trace_hotkey_vk(), None);
+        assert_eq!(invalid.config.trace_on_frame, 0);
+        let warning = invalid.warning.expect("expected fixed-text warning");
+        assert!(warning.contains("trace_hotkey is invalid"));
+        assert!(warning.contains("trace_on_frame is invalid"));
+        assert!(!warning.contains("SECRET_BAD_KEY"));
+        assert!(!warning.contains("-5"));
+
+        let wrong_type = parse_config_str("enabled = false\ntrace_hotkey = 99\n");
+        assert!(!wrong_type.config.enabled);
+        assert_eq!(wrong_type.config.trace_hotkey, "");
+        assert!(wrong_type.warning.is_some());
     }
 
     #[test]

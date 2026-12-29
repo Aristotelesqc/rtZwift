@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use crate::exports::EXPORT_COUNT;
+use crate::exports::{EXPORT_COUNT, EXPORT_NAMES, IS_HOOKED};
 
 /// Stores the `HINSTANCE` of this proxy DLL, set once in `DllMain`.
 static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -21,6 +21,69 @@ static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
 /// Accessed directly from the generated `x86_64` jump thunks in `exports.rs`.
 pub(crate) static RTZ_DISPATCH_TABLE: [AtomicPtr<c_void>; EXPORT_COUNT] =
     [const { AtomicPtr::new(ptr::null_mut()) }; EXPORT_COUNT];
+
+/// Tracks `forward` export slots resolved by the proxy's own internal probes.
+static PROXY_PROBED_SLOTS: [AtomicBool; EXPORT_COUNT] =
+    [const { AtomicBool::new(false) }; EXPORT_COUNT];
+
+/// Tracks `forward` export slots invoked by the host through assembly thunks.
+static HOST_FORWARD_CALLED: [AtomicBool; EXPORT_COUNT] =
+    [const { AtomicBool::new(false) }; EXPORT_COUNT];
+
+/// Fast lock-free lookup of an already-cached export pointer.
+///
+/// Used on warm GL 1.1 fast paths where `LastErrorGuard` must not run.
+#[inline]
+pub fn try_get_cached_export_ptr(index: usize) -> Option<NonNull<c_void>> {
+    let slot = RTZ_DISPATCH_TABLE.get(index)?;
+    NonNull::new(slot.load(Ordering::Acquire))
+}
+
+/// Resolves an export strictly for the proxy's own internal probing, marking
+/// the slot so measured-coverage reports do not falsely blame the host.
+#[inline]
+pub fn try_resolve_probe_export_ptr(index: usize) -> Option<NonNull<c_void>> {
+    if let Some(flag) = PROXY_PROBED_SLOTS.get(index) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    try_resolve_export_ptr(index)
+}
+
+/// Pure helper computing unhooked (`forward`) GL 1.1 exports called by the host.
+pub fn compute_unhooked_calls<'a>(
+    names: &[&'a str],
+    is_hooked: &[bool],
+    filled: &[bool],
+    proxy_probed: &[bool],
+    host_forwarded: &[bool],
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for (i, &name) in names.iter().enumerate() {
+        if is_hooked.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let by_host_thunk = host_forwarded.get(i).copied().unwrap_or(false);
+        let filled_not_proxy = filled.get(i).copied().unwrap_or(false)
+            && !proxy_probed.get(i).copied().unwrap_or(false);
+        if by_host_thunk || filled_not_proxy {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Collects every unhooked (`forward`) export observed as called by the host.
+pub fn collect_unhooked_gl11_calls() -> Vec<&'static str> {
+    let mut filled = [false; EXPORT_COUNT];
+    let mut probed = [false; EXPORT_COUNT];
+    let mut forwarded = [false; EXPORT_COUNT];
+    for i in 0..EXPORT_COUNT {
+        filled[i] = !RTZ_DISPATCH_TABLE[i].load(Ordering::Relaxed).is_null();
+        probed[i] = PROXY_PROBED_SLOTS[i].load(Ordering::Relaxed);
+        forwarded[i] = HOST_FORWARD_CALLED[i].load(Ordering::Relaxed);
+    }
+    compute_unhooked_calls(&EXPORT_NAMES, &IS_HOOKED, &filled, &probed, &forwarded)
+}
 
 /// Records our own module handle during `DLL_PROCESS_ATTACH`.
 pub fn set_self_module(hinst: usize) {
@@ -267,6 +330,9 @@ pub use platform::{dll_directory, pin_self_module, try_resolve_export_ptr, LastE
 /// contains any Rust panic so it never unwinds across FFI.
 pub(crate) extern "C" fn rtz_resolve_export(index: usize) -> *const c_void {
     let _incoming_error = LastErrorGuard::capture();
+    if let Some(flag) = HOST_FORWARD_CALLED.get(index) {
+        flag.store(true, Ordering::Relaxed);
+    }
     match catch_unwind(AssertUnwindSafe(|| try_resolve_export_ptr(index))) {
         Ok(Some(ptr)) => ptr.as_ptr().cast_const(),
         Ok(None) | Err(_) => rtz_missing_export_stub as *const c_void,
@@ -317,6 +383,30 @@ mod tests {
 
         assert!(res.is_none());
         assert_eq!(reported.as_deref(), Some("glViewport"));
+    }
+
+    #[test]
+    fn compute_unhooked_calls_excludes_hooks_and_proxy_only_probes() {
+        let names = ["glClear", "glGetString", "glBegin", "glFogf"];
+        let is_hooked = [true, false, true, false];
+        let filled = [true, true, true, true];
+        let proxy_probed = [false, true, false, false];
+        let host_forwarded = [false, false, false, true];
+
+        let unhooked =
+            compute_unhooked_calls(&names, &is_hooked, &filled, &proxy_probed, &host_forwarded);
+        assert_eq!(unhooked, vec!["glFogf"]);
+
+        // If host also calls a proxy-probed export via assembly thunk, report it.
+        let host_forwarded_both = [false, true, false, true];
+        let unhooked_both = compute_unhooked_calls(
+            &names,
+            &is_hooked,
+            &filled,
+            &proxy_probed,
+            &host_forwarded_both,
+        );
+        assert_eq!(unhooked_both, vec!["glGetString", "glFogf"]);
     }
 
     #[test]

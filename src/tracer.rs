@@ -1,0 +1,2836 @@
+//! One-shot binary OpenGL frame tracer, readback safety, and `GL_TIMESTAMP` timing.
+//!
+//! Strictly implements ADR 0002 (PR 2a):
+//! - Bounded state machine (`Idle -> Armed -> Capturing -> Finalizing -> Idle`)
+//!   scoped to a presenting `(hglrc, hwnd)` pair.
+//! - Preallocated fixed-size binary event buffer with consecutive identical-state
+//!   draw collapsing that preserves end-of-frame transitions, plus explicit
+//!   `truncated = true` signaling when hard capacity is exceeded.
+//! - Mid-ride initial state snapshot on entering `Capturing`.
+//! - Swap-time resize events (never sizing proxy resources from window size).
+//! - Pre-switch candidate target sampling with full PBO/8-pack/`GL_CLAMP_READ_COLOR`/
+//!   pixel-transfer readback safety and MSAA color resolve (skipping on active
+//!   host conditional rendering and marking MSAA depth unavailable).
+//! - Non-stalling `glQueryCounter(..., GL_TIMESTAMP)` ring buffer (`N = 4`) with
+//!   version-gated `GL_QUERY_BUFFER_BINDING` (`GL >= 4.4 || GL_ARB_query_buffer_object`).
+//! - Measured coverage reporting (unhooked GL 1.1 `forward` slots + distinct
+//!   unwrapped `wglGetProcAddress` names).
+//!
+//! Note: Unit tests using [`MockGlBackend`] validate **proxy logic only**, not
+//! OpenGL behavior, pixel parity, or driver compatibility.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+
+pub const TRACE_EVENT_CAPACITY: usize = 4096;
+pub const COLLAPSE_THRESHOLD_NUM: usize = 3;
+pub const COLLAPSE_THRESHOLD_DEN: usize = 4;
+pub const TIMESTAMP_RING_DEPTH: usize = 4;
+pub const MAX_SAMPLES_PER_TRACE: usize = 16;
+pub const MAX_PROGRAMS_PER_TRACE: usize = 16;
+
+// Common OpenGL constants used by tracer snapshots and readback hygiene.
+pub const GL_FALSE: u8 = 0;
+pub const GL_TRUE: u8 = 1;
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+pub const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
+pub const GL_STENCIL_BUFFER_BIT: u32 = 0x0000_0400;
+pub const GL_NEAREST: u32 = 0x2600;
+pub const GL_FLOAT: u32 = 0x1406;
+pub const GL_RGBA: u32 = 0x1908;
+pub const GL_DEPTH_COMPONENT: u32 = 0x1902;
+pub const GL_RGBA16F: u32 = 0x881A;
+pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+pub const GL_TEXTURE_2D_MULTISAMPLE: u32 = 0x9100;
+pub const GL_TEXTURE_BINDING_2D_MULTISAMPLE: u32 = 0x9104;
+pub const GL_TEXTURE_TARGET: u32 = 0x1006;
+pub const GL_FRAMEBUFFER: u32 = 0x8D40;
+pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+pub const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+pub const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
+pub const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+pub const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+pub const GL_STENCIL_ATTACHMENT: u32 = 0x8D20;
+pub const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+pub const GL_BACK: u32 = 0x0405;
+pub const GL_DEPTH: u32 = 0x1801;
+pub const GL_DEPTH_BITS: u32 = 0x0D56;
+pub const GL_VIEWPORT: u32 = 0x0BA2;
+pub const GL_SCISSOR_BOX: u32 = 0x0C10;
+pub const GL_SCISSOR_TEST: u32 = 0x0C11;
+pub const GL_DEPTH_TEST: u32 = 0x0B71;
+pub const GL_DEPTH_WRITEMASK: u32 = 0x0B72;
+pub const GL_DEPTH_FUNC: u32 = 0x0B74;
+pub const GL_DEPTH_RANGE: u32 = 0x0B70;
+pub const GL_DEPTH_CLEAR_VALUE: u32 = 0x0B73;
+pub const GL_STENCIL_TEST: u32 = 0x0B90;
+pub const GL_BLEND: u32 = 0x0BE2;
+pub const GL_FRAMEBUFFER_SRGB: u32 = 0x8DB9;
+pub const GL_POLYGON_MODE: u32 = 0x0B40;
+pub const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
+pub const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
+pub const GL_CLIP_ORIGIN: u32 = 0x935C;
+pub const GL_CLIP_DEPTH_MODE: u32 = 0x935D;
+pub const GL_READ_BUFFER: u32 = 0x0C02;
+pub const GL_SAMPLE_BUFFERS: u32 = 0x80A8;
+pub const GL_SAMPLES: u32 = 0x80A9;
+pub const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+pub const GL_PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
+pub const GL_PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
+pub const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+pub const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
+pub const GL_PACK_SWAP_BYTES: u32 = 0x0D00;
+pub const GL_PACK_LSB_FIRST: u32 = 0x0D01;
+pub const GL_PACK_ROW_LENGTH: u32 = 0x0D02;
+pub const GL_PACK_SKIP_ROWS: u32 = 0x0D03;
+pub const GL_PACK_SKIP_PIXELS: u32 = 0x0D04;
+pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+pub const GL_PACK_SKIP_IMAGES: u32 = 0x806B;
+pub const GL_PACK_IMAGE_HEIGHT: u32 = 0x806C;
+pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+pub const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
+pub const GL_UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
+pub const GL_UNPACK_SKIP_ROWS: u32 = 0x0CF3;
+pub const GL_CLAMP_READ_COLOR: u32 = 0x891C;
+pub const GL_MAP_COLOR: u32 = 0x0D10;
+pub const GL_MAP_STENCIL: u32 = 0x0D11;
+pub const GL_RED_SCALE: u32 = 0x0D14;
+pub const GL_RED_BIAS: u32 = 0x0D15;
+pub const GL_GREEN_SCALE: u32 = 0x0D18;
+pub const GL_GREEN_BIAS: u32 = 0x0D19;
+pub const GL_BLUE_SCALE: u32 = 0x0D1A;
+pub const GL_BLUE_BIAS: u32 = 0x0D1B;
+pub const GL_ALPHA_SCALE: u32 = 0x0D1C;
+pub const GL_ALPHA_BIAS: u32 = 0x0D1D;
+pub const GL_DEPTH_SCALE: u32 = 0x0D1E;
+pub const GL_DEPTH_BIAS: u32 = 0x0D1F;
+pub const GL_QUERY_BUFFER: u32 = 0x9192;
+pub const GL_QUERY_BUFFER_BINDING: u32 = 0x9193;
+pub const GL_TIMESTAMP: u32 = 0x8E28;
+pub const GL_QUERY_RESULT: u32 = 0x8866;
+pub const GL_QUERY_RESULT_AVAILABLE: u32 = 0x8867;
+pub const GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: u32 = 0x8CD0;
+pub const GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME: u32 = 0x8CD1;
+pub const GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: u32 = 0x8210;
+pub const GL_TEXTURE: u32 = 0x1702;
+pub const GL_RENDERBUFFER: u32 = 0x8D41;
+pub const GL_RENDERBUFFER_BINDING: u32 = 0x8CA7;
+pub const GL_TEXTURE_WIDTH: u32 = 0x1000;
+pub const GL_TEXTURE_HEIGHT: u32 = 0x1001;
+pub const GL_TEXTURE_INTERNAL_FORMAT: u32 = 0x1003;
+pub const GL_TEXTURE_SAMPLES: u32 = 0x9106;
+pub const GL_RENDERBUFFER_WIDTH: u32 = 0x8D42;
+pub const GL_RENDERBUFFER_HEIGHT: u32 = 0x8D43;
+pub const GL_RENDERBUFFER_INTERNAL_FORMAT: u32 = 0x8D44;
+pub const GL_RENDERBUFFER_SAMPLES: u32 = 0x8CAB;
+pub const GL_ACTIVE_UNIFORMS: u32 = 0x8B86;
+pub const GL_VERSION: u32 = 0x1F02;
+pub const GL_EXTENSIONS: u32 = 0x1F03;
+pub const GL_NUM_EXTENSIONS: u32 = 0x821D;
+pub const GL_MAJOR_VERSION: u32 = 0x821B;
+pub const GL_MINOR_VERSION: u32 = 0x821C;
+
+/// Finite-state machine governing one-shot frame tracing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TracerState {
+    Idle,
+    Armed,
+    Capturing,
+    Finalizing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentScope {
+    pub hglrc: usize,
+    pub hwnd: usize,
+}
+
+/// Snapshot captured immediately when entering `Capturing` (mid-ride safety).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlStateSnapshot {
+    pub draw_fbo: u32,
+    pub read_fbo: u32,
+    pub viewport: [i32; 4],
+    pub scissor: [i32; 4],
+    pub scissor_test: bool,
+    pub depth_test: bool,
+    pub depth_mask: bool,
+    pub depth_func: u32,
+    pub depth_range: [f64; 2],
+    pub clear_depth: f64,
+    pub stencil_test: bool,
+    pub blend: bool,
+    pub framebuffer_srgb: bool,
+    pub polygon_mode: u32,
+    pub program: u32,
+    pub vao: u32,
+    pub clip_origin: u32,
+    pub clip_depth_mode: u32,
+}
+
+impl Default for GlStateSnapshot {
+    fn default() -> Self {
+        Self {
+            draw_fbo: 0,
+            read_fbo: 0,
+            viewport: [0, 0, 0, 0],
+            scissor: [0, 0, 0, 0],
+            scissor_test: false,
+            depth_test: false,
+            depth_mask: true,
+            depth_func: 0x0201,
+            depth_range: [0.0, 1.0],
+            clear_depth: 1.0,
+            stencil_test: false,
+            blend: false,
+            framebuffer_srgb: false,
+            polygon_mode: 0x1B02,
+            program: 0,
+            vao: 0,
+            clip_origin: 0,
+            clip_depth_mode: 0,
+        }
+    }
+}
+
+/// Saved pixel-pack, PBO, read-clamp, and Compatibility pixel-transfer state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadbackState {
+    pub read_fbo: u32,
+    pub read_buffer: u32,
+    pub pixel_pack_buffer: u32,
+    pub pack_alignment: i32,
+    pub pack_row_length: i32,
+    pub pack_image_height: i32,
+    pub pack_skip_pixels: i32,
+    pub pack_skip_rows: i32,
+    pub pack_skip_images: i32,
+    pub pack_swap_bytes: i32,
+    pub pack_lsb_first: i32,
+    pub clamp_read_color: i32,
+    pub map_color: i32,
+    pub map_stencil: i32,
+    pub red_scale: f32,
+    pub green_scale: f32,
+    pub blue_scale: f32,
+    pub alpha_scale: f32,
+    pub depth_scale: f32,
+    pub red_bias: f32,
+    pub green_bias: f32,
+    pub blue_bias: f32,
+    pub alpha_bias: f32,
+    pub depth_bias: f32,
+}
+
+impl Default for ReadbackState {
+    fn default() -> Self {
+        Self {
+            read_fbo: 0,
+            read_buffer: GL_BACK,
+            pixel_pack_buffer: 0,
+            pack_alignment: 4,
+            pack_row_length: 0,
+            pack_image_height: 0,
+            pack_skip_pixels: 0,
+            pack_skip_rows: 0,
+            pack_skip_images: 0,
+            pack_swap_bytes: 0,
+            pack_lsb_first: 0,
+            clamp_read_color: 0,
+            map_color: 0,
+            map_stencil: 0,
+            red_scale: 1.0,
+            green_scale: 1.0,
+            blue_scale: 1.0,
+            alpha_scale: 1.0,
+            depth_scale: 1.0,
+            red_bias: 0.0,
+            green_bias: 0.0,
+            blue_bias: 0.0,
+            alpha_bias: 0.0,
+            depth_bias: 0.0,
+        }
+    }
+}
+
+/// Saved state neutralized during a diagnostic MSAA color resolve.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MsaaResolveState {
+    pub draw_fbo: u32,
+    pub scissor_test_0: bool,
+    pub framebuffer_srgb: bool,
+    pub texture_2d: u32,
+    pub pixel_unpack_buffer: u32,
+    pub unpack_alignment: i32,
+    pub unpack_row_length: i32,
+    pub unpack_skip_pixels: i32,
+    pub unpack_skip_rows: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentObjectType {
+    None,
+    Texture2D,
+    Texture2DMultisample,
+    Renderbuffer,
+    DefaultFramebuffer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentInfo {
+    pub object_type: AttachmentObjectType,
+    pub name: u32,
+    pub width: i32,
+    pub height: i32,
+    pub internal_format: u32,
+    pub samples: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorStats {
+    pub sample_count: usize,
+    pub min: f32,
+    pub p50: f32,
+    pub p99: f32,
+    pub max: f32,
+    pub pct_above_one: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepthStats {
+    pub sample_count: usize,
+    pub min: f32,
+    pub max: f32,
+    pub center: f32,
+    pub corners: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleReason {
+    BeforeFboSwitch,
+    BeforeClear,
+    BeforeBlit,
+    BeforePresent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetSample {
+    pub seq: u64,
+    pub reason: SampleReason,
+    pub fbo: u32,
+    pub width: i32,
+    pub height: i32,
+    pub sample_buffers: i32,
+    pub samples: i32,
+    pub framebuffer_srgb: bool,
+    pub color_encoding: u32,
+    pub color_attachment: AttachmentInfo,
+    pub depth_attachment: AttachmentInfo,
+    pub color_stats: Option<ColorStats>,
+    pub depth_stats: Option<DepthStats>,
+    pub note: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramInfo {
+    pub program: u32,
+    pub uniform_count: i32,
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawStateKey {
+    pub draw_fbo: u32,
+    pub program: u32,
+    pub depth_test: bool,
+    pub stencil_test: bool,
+    pub blend: bool,
+    pub viewport: [i32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EventKind {
+    StateInvalidated {
+        source: &'static str,
+    },
+    StateRequeried,
+    WindowResize {
+        width: i32,
+        height: i32,
+    },
+    Enable {
+        cap: u32,
+    },
+    Disable {
+        cap: u32,
+    },
+    Enablei {
+        cap: u32,
+        index: u32,
+    },
+    Disablei {
+        cap: u32,
+        index: u32,
+    },
+    Viewport {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Scissor {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Clear {
+        mask: u32,
+    },
+    DepthFunc {
+        func: u32,
+    },
+    DepthMask {
+        flag: u8,
+    },
+    DepthRange {
+        near: f64,
+        far: f64,
+    },
+    ClearDepth {
+        depth: f64,
+    },
+    ClipControl {
+        origin: u32,
+        depth_mode: u32,
+    },
+    ReadBuffer {
+        mode: u32,
+    },
+    DrawBuffer {
+        mode: u32,
+    },
+    DrawBuffers {
+        count: i32,
+    },
+    StencilFunc {
+        func: u32,
+        ref_val: i32,
+        mask: u32,
+    },
+    StencilOp {
+        sfail: u32,
+        dpfail: u32,
+        dppass: u32,
+    },
+    StencilMask {
+        mask: u32,
+    },
+    BlendFunc {
+        sfactor: u32,
+        dfactor: u32,
+    },
+    BlendFuncSeparate {
+        src_rgb: u32,
+        dst_rgb: u32,
+        src_alpha: u32,
+        dst_alpha: u32,
+    },
+    BindFramebuffer {
+        target: u32,
+        fbo: u32,
+    },
+    BlitFramebuffer {
+        src: [i32; 4],
+        dst: [i32; 4],
+        mask: u32,
+        filter: u32,
+    },
+    ClearBuffer {
+        buffer: u32,
+        drawbuffer: i32,
+    },
+    FramebufferAttachment {
+        target: u32,
+        attachment: u32,
+        object_type: u32,
+        name: u32,
+    },
+    CopyImage {
+        target: u32,
+    },
+    DispatchCompute {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    UseProgram {
+        program: u32,
+    },
+    BindBufferRange {
+        target: u32,
+        index: u32,
+        buffer: u32,
+    },
+    ConditionalRender {
+        active: bool,
+    },
+    BeginPrimitive {
+        mode: u32,
+    },
+    CallList {
+        list: u32,
+    },
+    CallLists {
+        count: i32,
+    },
+    PopAttrib,
+    DebugGroup {
+        push: bool,
+    },
+    ObjectLabel {
+        identifier: u32,
+        name: u32,
+    },
+    DrawArrays {
+        mode: u32,
+        first: i32,
+        count: i32,
+    },
+    DrawElements {
+        mode: u32,
+        count: i32,
+        index_type: u32,
+    },
+    ModernDraw {
+        tag: u8,
+        mode: u32,
+        count: i32,
+    },
+}
+
+impl EventKind {
+    fn is_collapsible_draw(self) -> bool {
+        matches!(
+            self,
+            Self::DrawArrays { .. } | Self::DrawElements { .. } | Self::ModernDraw { .. }
+        )
+    }
+
+    fn is_critical_transition(self) -> bool {
+        !self.is_collapsible_draw()
+            && !matches!(self, Self::BeginPrimitive { .. } | Self::ObjectLabel { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TraceEvent {
+    pub seq: u64,
+    pub repeat_count: u32,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CoverageReport {
+    pub unhooked_gl11: Vec<String>,
+    pub unwrapped_wgl_procs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimestampSummary {
+    pub completed_samples: u64,
+    pub missed_samples: u64,
+    pub last_duration_ns: Option<u64>,
+    pub query_buffer_object_supported: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedTrace {
+    pub frame: u64,
+    pub hglrc: usize,
+    pub hwnd: usize,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub truncated: bool,
+    pub dropped_count: u64,
+    pub dropped_seq_range: Option<(u64, u64)>,
+    pub initial_snapshot: Option<GlStateSnapshot>,
+    pub events: Vec<TraceEvent>,
+    pub samples: Vec<TargetSample>,
+    pub programs: Vec<ProgramInfo>,
+    pub timing: TimestampSummary,
+    pub coverage: CoverageReport,
+}
+
+/// Abstract GL probe backend allowing deterministic proxy-logic unit tests.
+pub trait GlProbeBackend {
+    fn supports_query_buffer_object(&self) -> bool;
+    fn snapshot_state(&mut self) -> GlStateSnapshot;
+    fn query_sample_buffers(&mut self, fbo: u32) -> (i32, i32);
+    fn save_and_bind_read_fbo(&mut self, _fbo: u32) -> Option<u32> {
+        None
+    }
+    fn restore_read_fbo(&mut self, _prev: u32) {}
+    fn query_color_encoding(&mut self, fbo: u32) -> u32;
+    fn query_attachment(&mut self, fbo: u32, attachment: u32) -> AttachmentInfo;
+    fn save_readback_state(&mut self) -> ReadbackState;
+    fn neutralize_readback_state(&mut self);
+    fn restore_readback_state(&mut self, state: &ReadbackState);
+    fn save_msaa_resolve_state(&mut self) -> MsaaResolveState;
+    fn neutralize_msaa_resolve_state(&mut self);
+    fn restore_msaa_resolve_state(&mut self, state: &MsaaResolveState);
+    fn ensure_msaa_resolve_target(&mut self, width: i32, height: i32, internal_format: u32) -> u32;
+    fn blit_resolve_color(&mut self, src_fbo: u32, dst_fbo: u32, width: i32, height: i32) -> bool;
+    fn read_color_grid_rgba(&mut self, width: i32, height: i32) -> Option<Vec<f32>>;
+    fn read_depth_grid(&mut self, width: i32, height: i32) -> Option<Vec<f32>>;
+    fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo>;
+    fn save_query_buffer_binding(&mut self) -> u32;
+    fn set_query_buffer_binding(&mut self, buffer: u32);
+    fn emit_timestamp_pair(&mut self, slot: usize) -> Option<(u32, u32)>;
+    fn poll_timestamp_pair(&mut self, begin_q: u32, end_q: u32) -> Option<u64>;
+}
+
+/// Computes empirical luminance/channel statistics from RGBA float samples.
+pub fn compute_color_stats(rgba: &[f32]) -> Option<ColorStats> {
+    if rgba.len() < 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(rgba.len() / 4);
+    let mut above_one = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        let m = px[0].max(px[1]).max(px[2]);
+        if !m.is_finite() {
+            continue;
+        }
+        if m > 1.0 {
+            above_one += 1;
+        }
+        vals.push(m);
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    let pct = |num: usize, den: usize| -> usize { ((num * (n - 1)) / den).min(n - 1) };
+    Some(ColorStats {
+        sample_count: n,
+        min: vals[0],
+        p50: vals[pct(1, 2)],
+        p99: vals[pct(99, 100)],
+        max: vals[n - 1],
+        pct_above_one: (above_one as f32 * 100.0) / (n as f32),
+    })
+}
+
+/// Computes empirical depth summary from a grid of depth samples.
+pub fn compute_depth_stats(depths: &[f32]) -> Option<DepthStats> {
+    if depths.is_empty() {
+        return None;
+    }
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &d in depths {
+        if d.is_finite() {
+            min = min.min(d);
+            max = max.max(d);
+        }
+    }
+    if !min.is_finite() {
+        return None;
+    }
+    let n = depths.len();
+    let center = depths[n / 2];
+    let corners = if n >= 4 {
+        [depths[0], depths[1], depths[2], depths[3]]
+    } else {
+        [depths[0]; 4]
+    };
+    Some(DepthStats {
+        sample_count: n,
+        min,
+        max,
+        center,
+        corners,
+    })
+}
+
+/// Non-stalling `glQueryCounter(..., GL_TIMESTAMP)` ring buffer (`N = 4`).
+///
+/// Never uses `GL_TIME_ELAPSED`, avoiding `0x502` collisions with host queries.
+#[derive(Debug)]
+pub struct TimestampRing {
+    slots: [Option<(u32, u32)>; TIMESTAMP_RING_DEPTH],
+    write_idx: usize,
+    pub completed_samples: u64,
+    pub missed_samples: u64,
+    pub last_duration_ns: Option<u64>,
+    pub query_buffer_object_supported: bool,
+}
+
+impl Default for TimestampRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimestampRing {
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; TIMESTAMP_RING_DEPTH],
+            write_idx: 0,
+            completed_samples: 0,
+            missed_samples: 0,
+            last_duration_ns: None,
+            query_buffer_object_supported: false,
+        }
+    }
+
+    pub fn tick<B: GlProbeBackend>(&mut self, backend: &mut B) {
+        let qbo = backend.supports_query_buffer_object();
+        self.query_buffer_object_supported = qbo;
+
+        let saved_qbo = if qbo {
+            let prev = backend.save_query_buffer_binding();
+            if prev != 0 {
+                backend.set_query_buffer_binding(0);
+            }
+            Some(prev)
+        } else {
+            None
+        };
+
+        let slot = self.write_idx;
+        if let Some((begin_q, end_q)) = self.slots[slot] {
+            match backend.poll_timestamp_pair(begin_q, end_q) {
+                Some(ns) => {
+                    self.completed_samples += 1;
+                    self.last_duration_ns = Some(ns);
+                }
+                None => {
+                    self.missed_samples += 1;
+                }
+            }
+        }
+
+        self.slots[slot] = backend.emit_timestamp_pair(slot);
+        self.write_idx = (self.write_idx + 1) % TIMESTAMP_RING_DEPTH;
+
+        if let Some(prev) = saved_qbo {
+            if prev != 0 {
+                backend.set_query_buffer_binding(prev);
+            }
+        }
+    }
+
+    pub fn summary(&self) -> TimestampSummary {
+        TimestampSummary {
+            completed_samples: self.completed_samples,
+            missed_samples: self.missed_samples,
+            last_duration_ns: self.last_duration_ns,
+            query_buffer_object_supported: self.query_buffer_object_supported,
+        }
+    }
+}
+
+/// Core one-shot frame tracer state machine and binary event recorder.
+pub struct FrameTracer {
+    state: TracerState,
+    scope: Option<PresentScope>,
+    hotkey_was_down: bool,
+    trace_on_frame_fired: bool,
+    capturing_frame: u64,
+    window_width: i32,
+    window_height: i32,
+    seq: u64,
+    event_capacity: usize,
+    events: Vec<TraceEvent>,
+    truncated: bool,
+    dropped_count: u64,
+    dropped_seq_first: u64,
+    dropped_seq_last: u64,
+    initial_snapshot: Option<GlStateSnapshot>,
+    samples: Vec<TargetSample>,
+    sampled_fbos: HashSet<u32>,
+    programs: Vec<ProgramInfo>,
+    inspected_programs: HashSet<u32>,
+    current_draw_fbo: u32,
+    current_program: u32,
+    current_depth_test: bool,
+    current_stencil_test: bool,
+    current_blend: bool,
+    current_viewport: [i32; 4],
+    fbo_has_draws: bool,
+    state_dirty: bool,
+    last_draw_key: Option<DrawStateKey>,
+    conditional_render_active: bool,
+    timing: TimestampRing,
+}
+
+impl Default for FrameTracer {
+    fn default() -> Self {
+        Self::new(TRACE_EVENT_CAPACITY)
+    }
+}
+
+impl FrameTracer {
+    pub fn new(event_capacity: usize) -> Self {
+        Self {
+            state: TracerState::Idle,
+            scope: None,
+            hotkey_was_down: false,
+            trace_on_frame_fired: false,
+            capturing_frame: 0,
+            window_width: 0,
+            window_height: 0,
+            seq: 0,
+            event_capacity: event_capacity.max(16),
+            events: Vec::new(),
+            truncated: false,
+            dropped_count: 0,
+            dropped_seq_first: 0,
+            dropped_seq_last: 0,
+            initial_snapshot: None,
+            samples: Vec::new(),
+            sampled_fbos: HashSet::new(),
+            programs: Vec::new(),
+            inspected_programs: HashSet::new(),
+            current_draw_fbo: 0,
+            current_program: 0,
+            current_depth_test: false,
+            current_stencil_test: false,
+            current_blend: false,
+            current_viewport: [0, 0, 0, 0],
+            fbo_has_draws: false,
+            state_dirty: false,
+            last_draw_key: None,
+            conditional_render_active: false,
+            timing: TimestampRing::new(),
+        }
+    }
+
+    pub fn state(&self) -> TracerState {
+        self.state
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.state == TracerState::Capturing
+    }
+
+    pub fn is_state_dirty(&self) -> bool {
+        self.state_dirty
+    }
+
+    pub fn is_conditional_render_active(&self) -> bool {
+        self.conditional_render_active
+    }
+
+    pub fn set_conditional_render_active(&mut self, active: bool) {
+        self.conditional_render_active = active;
+        if self.state == TracerState::Capturing {
+            self.record_event(EventKind::ConditionalRender { active });
+        }
+    }
+
+    pub fn arm(&mut self) {
+        if self.state == TracerState::Idle {
+            self.state = TracerState::Armed;
+        }
+    }
+
+    /// Samples `BeforePresent` before the host swaps double buffers so the
+    /// backbuffer contents are still valid when read. Clears `fbo_has_draws` so
+    /// post-swap `on_present_swap` will not double-sample.
+    pub fn prepare_present_sample<B: GlProbeBackend>(
+        &mut self,
+        scope: PresentScope,
+        backend: &mut B,
+    ) {
+        if self.state != TracerState::Capturing || !self.fbo_has_draws {
+            return;
+        }
+        if let Some(tracked) = self.scope {
+            if tracked != scope {
+                return;
+            }
+        }
+        self.sample_target(SampleReason::BeforePresent, backend);
+        self.fbo_has_draws = false;
+    }
+
+    /// Evaluates rising-edge foreground hotkey and `trace_on_frame` trigger on
+    /// a presenting `(hglrc, hwnd)` swap. Returns `(completed_trace, now_capturing)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_present_swap<B: GlProbeBackend>(
+        &mut self,
+        scope: PresentScope,
+        successful: bool,
+        frame: u64,
+        win_w: i32,
+        win_h: i32,
+        hotkey_down: bool,
+        is_foreground: bool,
+        trace_on_frame: u64,
+        backend: &mut B,
+        coverage: CoverageReport,
+    ) -> Option<CompletedTrace> {
+        // Scope strictly to the first valid presenting (context, window) pair.
+        let tracked = *self.scope.get_or_insert(scope);
+        if tracked != scope || !successful {
+            return None;
+        }
+
+        self.timing.tick(backend);
+
+        let resized =
+            (win_w > 0 && win_h > 0) && (self.window_width != win_w || self.window_height != win_h);
+        if resized {
+            self.window_width = win_w;
+            self.window_height = win_h;
+            if self.state == TracerState::Capturing {
+                self.record_event(EventKind::WindowResize {
+                    width: win_w,
+                    height: win_h,
+                });
+            }
+        }
+
+        let rising_hotkey = hotkey_down && !self.hotkey_was_down && is_foreground;
+        self.hotkey_was_down = hotkey_down;
+
+        if rising_hotkey && self.state == TracerState::Idle {
+            self.state = TracerState::Armed;
+        }
+
+        if trace_on_frame >= 1 && !self.trace_on_frame_fired {
+            if frame + 1 == trace_on_frame && self.state == TracerState::Idle {
+                self.state = TracerState::Armed;
+            } else if frame == trace_on_frame && self.state == TracerState::Idle {
+                self.trace_on_frame_fired = true;
+                self.begin_capture(frame, backend);
+                return None;
+            }
+        }
+
+        match self.state {
+            TracerState::Capturing => {
+                if self.fbo_has_draws {
+                    self.sample_target(SampleReason::BeforePresent, backend);
+                    self.fbo_has_draws = false;
+                }
+                self.state = TracerState::Finalizing;
+                let completed = self.finalize(coverage);
+                self.state = TracerState::Idle;
+                Some(completed)
+            }
+            TracerState::Armed => {
+                if trace_on_frame >= 1 && frame + 1 == trace_on_frame {
+                    self.trace_on_frame_fired = true;
+                }
+                self.begin_capture(frame + 1, backend);
+                None
+            }
+            TracerState::Idle | TracerState::Finalizing => None,
+        }
+    }
+
+    pub fn begin_capture<B: GlProbeBackend>(&mut self, frame: u64, backend: &mut B) {
+        self.state = TracerState::Capturing;
+        self.capturing_frame = frame;
+        self.seq = 0;
+        self.events.clear();
+        self.events.reserve(self.event_capacity);
+        self.truncated = false;
+        self.dropped_count = 0;
+        self.dropped_seq_first = 0;
+        self.dropped_seq_last = 0;
+        self.samples.clear();
+        self.sampled_fbos.clear();
+        self.programs.clear();
+        self.inspected_programs.clear();
+        self.fbo_has_draws = false;
+        self.state_dirty = false;
+        self.last_draw_key = None;
+
+        // Mid-ride initial state snapshot (does not depend on Idle shadowing).
+        let snap = backend.snapshot_state();
+        self.current_draw_fbo = snap.draw_fbo;
+        self.current_program = snap.program;
+        self.current_depth_test = snap.depth_test;
+        self.current_stencil_test = snap.stencil_test;
+        self.current_blend = snap.blend;
+        self.current_viewport = snap.viewport;
+        self.initial_snapshot = Some(snap);
+    }
+
+    fn finalize(&mut self, coverage: CoverageReport) -> CompletedTrace {
+        let scope = self.scope.unwrap_or(PresentScope { hglrc: 0, hwnd: 0 });
+        let dropped_seq_range = if self.truncated {
+            Some((self.dropped_seq_first, self.dropped_seq_last))
+        } else {
+            None
+        };
+        CompletedTrace {
+            frame: self.capturing_frame,
+            hglrc: scope.hglrc,
+            hwnd: scope.hwnd,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            truncated: self.truncated,
+            dropped_count: self.dropped_count,
+            dropped_seq_range,
+            initial_snapshot: self.initial_snapshot.take(),
+            events: std::mem::take(&mut self.events),
+            samples: std::mem::take(&mut self.samples),
+            programs: std::mem::take(&mut self.programs),
+            timing: self.timing.summary(),
+            coverage,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn current_draw_key(&self) -> DrawStateKey {
+        DrawStateKey {
+            draw_fbo: self.current_draw_fbo,
+            program: self.current_program,
+            depth_test: self.current_depth_test,
+            stencil_test: self.current_stencil_test,
+            blend: self.current_blend,
+            viewport: self.current_viewport,
+        }
+    }
+
+    fn record_drop(&mut self, seq: u64) {
+        if !self.truncated {
+            self.truncated = true;
+            self.dropped_seq_first = seq;
+        }
+        self.dropped_seq_last = seq;
+        self.dropped_count += 1;
+    }
+
+    /// Appends a binary event, collapsing consecutive identical-state draws when
+    /// buffer occupancy reaches 75% so end-of-frame transitions remain intact.
+    pub fn record_event(&mut self, kind: EventKind) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        let seq = self.next_seq();
+        let high_water = (self.event_capacity * COLLAPSE_THRESHOLD_NUM) / COLLAPSE_THRESHOLD_DEN;
+
+        if kind.is_collapsible_draw() {
+            let key = self.current_draw_key();
+            if self.events.len() >= high_water && self.last_draw_key == Some(key) {
+                if let Some(last) = self.events.last_mut() {
+                    if last.kind.is_collapsible_draw() {
+                        last.repeat_count = last.repeat_count.saturating_add(1);
+                        return;
+                    }
+                }
+            }
+            self.last_draw_key = Some(key);
+        } else {
+            self.last_draw_key = None;
+        }
+
+        if self.events.len() >= self.event_capacity {
+            // If full, try collapsing into an earlier trailing draw when possible
+            // before dropping; never evict critical transition events silently.
+            if kind.is_critical_transition() {
+                if let Some(pos) = self
+                    .events
+                    .iter()
+                    .rposition(|e| e.kind.is_collapsible_draw())
+                {
+                    let removed = self.events.remove(pos);
+                    self.record_drop(removed.seq);
+                    self.events.push(TraceEvent {
+                        seq,
+                        repeat_count: 1,
+                        kind,
+                    });
+                    return;
+                }
+            }
+            self.record_drop(seq);
+            return;
+        }
+
+        self.events.push(TraceEvent {
+            seq,
+            repeat_count: 1,
+            kind,
+        });
+    }
+
+    /// Marks traced state unknown after `glPopAttrib`, `glCallList`, or `glCallLists`.
+    /// Does NOT issue any `glGet*` query (safe inside `glBegin`/`glEnd` blocks).
+    pub fn record_state_invalidated(&mut self, source: &'static str, kind: EventKind) {
+        self.state_dirty = true;
+        if self.state == TracerState::Capturing {
+            self.record_event(kind);
+            self.record_event(EventKind::StateInvalidated { source });
+        }
+    }
+
+    /// Called by `glBegin` — strictly forbids `glGet*` queries.
+    pub fn record_gl_begin(&mut self, mode: u32) {
+        if self.state == TracerState::Capturing {
+            self.record_event(EventKind::BeginPrimitive { mode });
+        }
+    }
+
+    /// Called on hooked draws (`glDrawArrays`, `glDrawElements`, modern draws):
+    /// re-queries state if invalidated by `glPopAttrib`/`glCallList`/`glCallLists`.
+    pub fn on_draw<B: GlProbeBackend>(&mut self, kind: EventKind, backend: &mut B) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        if self.state_dirty {
+            let snap = backend.snapshot_state();
+            self.current_draw_fbo = snap.draw_fbo;
+            self.current_program = snap.program;
+            self.current_depth_test = snap.depth_test;
+            self.current_stencil_test = snap.stencil_test;
+            self.current_blend = snap.blend;
+            self.current_viewport = snap.viewport;
+            self.state_dirty = false;
+            self.record_event(EventKind::StateRequeried);
+        }
+        if self.current_program != 0
+            && self.programs.len() < MAX_PROGRAMS_PER_TRACE
+            && self.inspected_programs.insert(self.current_program)
+        {
+            if let Some(info) = backend.introspect_program(self.current_program) {
+                self.programs.push(info);
+            }
+        }
+        self.fbo_has_draws = true;
+        self.record_event(kind);
+    }
+
+    pub fn on_bind_framebuffer<B: GlProbeBackend>(
+        &mut self,
+        target: u32,
+        fbo: u32,
+        backend: &mut B,
+    ) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        let affects_draw = target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER;
+        if affects_draw && fbo != self.current_draw_fbo && self.fbo_has_draws {
+            self.sample_target(SampleReason::BeforeFboSwitch, backend);
+            self.fbo_has_draws = false;
+        }
+        if affects_draw {
+            self.current_draw_fbo = fbo;
+        }
+        self.record_event(EventKind::BindFramebuffer { target, fbo });
+    }
+
+    pub fn on_clear<B: GlProbeBackend>(&mut self, mask: u32, backend: &mut B) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        if self.fbo_has_draws {
+            self.sample_target(SampleReason::BeforeClear, backend);
+            self.fbo_has_draws = false;
+        }
+        self.record_event(EventKind::Clear { mask });
+    }
+
+    pub fn on_blit<B: GlProbeBackend>(
+        &mut self,
+        src: [i32; 4],
+        dst: [i32; 4],
+        mask: u32,
+        filter: u32,
+        backend: &mut B,
+    ) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        if self.fbo_has_draws {
+            self.sample_target(SampleReason::BeforeBlit, backend);
+            self.fbo_has_draws = false;
+        }
+        self.record_event(EventKind::BlitFramebuffer {
+            src,
+            dst,
+            mask,
+            filter,
+        });
+    }
+
+    pub fn on_enable(&mut self, cap: u32, enabled: bool) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        match cap {
+            GL_DEPTH_TEST => self.current_depth_test = enabled,
+            GL_STENCIL_TEST => self.current_stencil_test = enabled,
+            GL_BLEND => self.current_blend = enabled,
+            _ => {}
+        }
+        let kind = if enabled {
+            EventKind::Enable { cap }
+        } else {
+            EventKind::Disable { cap }
+        };
+        self.record_event(kind);
+    }
+
+    pub fn on_viewport(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        self.current_viewport = [x, y, w, h];
+        self.record_event(EventKind::Viewport { x, y, w, h });
+    }
+
+    pub fn on_use_program(&mut self, program: u32) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        self.current_program = program;
+        self.record_event(EventKind::UseProgram { program });
+    }
+
+    /// Samples empirical color & depth statistics on the active draw FBO before
+    /// the host switches away from it, clears it, blits from it, or presents.
+    pub fn sample_target<B: GlProbeBackend>(&mut self, reason: SampleReason, backend: &mut B) {
+        if self.samples.len() >= MAX_SAMPLES_PER_TRACE {
+            return;
+        }
+        let fbo = self.current_draw_fbo;
+        if !self.sampled_fbos.insert(fbo) && reason != SampleReason::BeforePresent {
+            return;
+        }
+
+        let snap = backend.snapshot_state();
+        let saved_read_fbo = backend.save_and_bind_read_fbo(fbo);
+        let (sample_buffers, samples) = backend.query_sample_buffers(fbo);
+        let color_att = backend.query_attachment(fbo, GL_COLOR_ATTACHMENT0);
+        let depth_att = backend.query_attachment(fbo, GL_DEPTH_ATTACHMENT);
+        let color_encoding = if color_att.object_type != AttachmentObjectType::None {
+            backend.query_color_encoding(fbo)
+        } else {
+            0
+        };
+        let w = color_att.width.max(snap.viewport[2]);
+        let h = color_att.height.max(snap.viewport[3]);
+
+        let mut color_stats = None;
+        let mut depth_stats = None;
+        let mut note = None;
+
+        if w <= 0 || h <= 0 {
+            note = Some("skipped_empty_dimensions");
+        } else if sample_buffers > 0 {
+            // ADR 0002 §4: never call glReadPixels directly on MSAA targets.
+            if self.conditional_render_active {
+                note = Some("msaa_resolve_skipped_conditional_render_active");
+            } else {
+                let resolve_state = backend.save_msaa_resolve_state();
+                backend.neutralize_msaa_resolve_state();
+                let fmt = if color_att.internal_format != 0 {
+                    color_att.internal_format
+                } else {
+                    GL_RGBA16F
+                };
+                let dst_fbo = backend.ensure_msaa_resolve_target(w, h, fmt);
+                let ok = dst_fbo != 0 && backend.blit_resolve_color(fbo, dst_fbo, w, h);
+                if ok {
+                    let rb_state = backend.save_readback_state();
+                    backend.neutralize_readback_state();
+                    color_stats = backend
+                        .read_color_grid_rgba(w, h)
+                        .and_then(|v| compute_color_stats(&v));
+                    backend.restore_readback_state(&rb_state);
+                    note = Some("msaa_color_resolved; msaa_depth_unavailable");
+                } else {
+                    note = Some("msaa_resolve_failed; depth_unavailable");
+                }
+                backend.restore_msaa_resolve_state(&resolve_state);
+            }
+        } else {
+            let rb_state = backend.save_readback_state();
+            backend.neutralize_readback_state();
+            if color_att.object_type != AttachmentObjectType::None {
+                color_stats = backend
+                    .read_color_grid_rgba(w, h)
+                    .and_then(|v| compute_color_stats(&v));
+            }
+            if depth_att.object_type != AttachmentObjectType::None {
+                depth_stats = backend
+                    .read_depth_grid(w, h)
+                    .and_then(|v| compute_depth_stats(&v));
+            }
+            backend.restore_readback_state(&rb_state);
+        }
+
+        if let Some(prev) = saved_read_fbo {
+            backend.restore_read_fbo(prev);
+        }
+
+        self.samples.push(TargetSample {
+            seq: self.seq,
+            reason,
+            fbo,
+            width: w,
+            height: h,
+            sample_buffers,
+            samples,
+            framebuffer_srgb: snap.framebuffer_srgb,
+            color_encoding,
+            color_attachment: color_att,
+            depth_attachment: depth_att,
+            color_stats,
+            depth_stats,
+            note,
+        });
+    }
+}
+
+/// Permanently disables tracing/proof work for the session after a panic.
+static TRACING_DISABLED_BY_PANIC: AtomicBool = AtomicBool::new(false);
+
+pub fn disable_tracing_after_panic() {
+    TRACING_DISABLED_BY_PANIC.store(true, Ordering::Release);
+}
+
+pub fn is_tracing_disabled_by_panic() -> bool {
+    TRACING_DISABLED_BY_PANIC.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub mod real_gl {
+    use super::*;
+    use core::ffi::c_void;
+    use std::ffi::CStr;
+
+    use crate::exports::{
+        IDX_GL_BIND_TEXTURE, IDX_GL_DELETE_TEXTURES, IDX_GL_GEN_TEXTURES, IDX_GL_GET_BOOLEANV,
+        IDX_GL_GET_FLOATV, IDX_GL_GET_INTEGERV, IDX_GL_GET_STRING,
+        IDX_GL_GET_TEX_LEVEL_PARAMETERIV, IDX_GL_IS_ENABLED, IDX_GL_PIXEL_STOREI,
+        IDX_GL_PIXEL_TRANSFERF, IDX_GL_PIXEL_TRANSFERI, IDX_GL_READ_PIXELS, IDX_GL_TEX_IMAGE_2D,
+    };
+    use crate::gl_dispatch::{self, InternalProcId};
+    use crate::system_gl::try_resolve_probe_export_ptr;
+
+    type GlGetIntegervFn = unsafe extern "system" fn(u32, *mut i32);
+    type GlGetFloatvFn = unsafe extern "system" fn(u32, *mut f32);
+    type GlGetBooleanvFn = unsafe extern "system" fn(u32, *mut u8);
+    type GlEnableFn = unsafe extern "system" fn(u32);
+    type GlDisableFn = unsafe extern "system" fn(u32);
+    type GlIsEnabledFn = unsafe extern "system" fn(u32) -> u8;
+    type GlGetStringFn = unsafe extern "system" fn(u32) -> *const u8;
+    type GlGetStringiFn = unsafe extern "system" fn(u32, u32) -> *const u8;
+    type GlPixelStoreiFn = unsafe extern "system" fn(u32, i32);
+    type GlPixelTransferfFn = unsafe extern "system" fn(u32, f32);
+    type GlPixelTransferiFn = unsafe extern "system" fn(u32, i32);
+    type GlReadPixelsFn = unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+    type GlBindTextureFn = unsafe extern "system" fn(u32, u32);
+    type GlGenTexturesFn = unsafe extern "system" fn(i32, *mut u32);
+    type GlDeleteTexturesFn = unsafe extern "system" fn(i32, *const u32);
+    type GlTexImage2DFn =
+        unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+    type GlGetTexLevelParamivFn = unsafe extern "system" fn(u32, i32, u32, *mut i32);
+    type GlGetTextureParamivFn = unsafe extern "system" fn(u32, u32, *mut i32);
+    type GlGetTextureLevelParamivFn = unsafe extern "system" fn(u32, i32, u32, *mut i32);
+    type GlBindFramebufferFn = unsafe extern "system" fn(u32, u32);
+    type GlBindRenderbufferFn = unsafe extern "system" fn(u32, u32);
+    type GlBlitFramebufferFn =
+        unsafe extern "system" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+    type GlGenFramebuffersFn = unsafe extern "system" fn(i32, *mut u32);
+    type GlDeleteFramebuffersFn = unsafe extern "system" fn(i32, *const u32);
+    type GlFramebufferTex2DFn = unsafe extern "system" fn(u32, u32, u32, u32, i32);
+    type GlGetFbAttParamivFn = unsafe extern "system" fn(u32, u32, u32, *mut i32);
+    type GlGetRbParamivFn = unsafe extern "system" fn(u32, u32, *mut i32);
+    type GlIsEnablediFn = unsafe extern "system" fn(u32, u32) -> u8;
+    type GlDisableiFn = unsafe extern "system" fn(u32, u32);
+    type GlEnableiFn = unsafe extern "system" fn(u32, u32);
+    type GlClampColorFn = unsafe extern "system" fn(u32, u32);
+    type GlBindBufferFn = unsafe extern "system" fn(u32, u32);
+    type GlGenQueriesFn = unsafe extern "system" fn(i32, *mut u32);
+    type GlDeleteQueriesFn = unsafe extern "system" fn(i32, *const u32);
+    type GlQueryCounterFn = unsafe extern "system" fn(u32, u32);
+    type GlGetQueryObjUivFn = unsafe extern "system" fn(u32, u32, *mut u32);
+    type GlGetQueryObjUi64vFn = unsafe extern "system" fn(u32, u32, *mut u64);
+    type GlGetProgramivFn = unsafe extern "system" fn(u32, u32, *mut i32);
+    type GlGetActiveUniformFn =
+        unsafe extern "system" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut u8);
+
+    /// Tracks proxy-owned GL objects per context for safe pre-forward deletion.
+    #[derive(Debug, Default)]
+    pub struct ProxyGlObjects {
+        pub resolve_fbo: u32,
+        pub resolve_tex: u32,
+        pub resolve_w: i32,
+        pub resolve_h: i32,
+        pub resolve_fmt: u32,
+        pub queries: [u32; TIMESTAMP_RING_DEPTH * 2],
+    }
+
+    impl ProxyGlObjects {
+        /// Deletes all owned GL objects.
+        ///
+        /// # Safety
+        /// Must only be called while the owning `HGLRC` is current on the
+        /// calling thread (before forwarding `wglDeleteContext`).
+        pub unsafe fn delete_all_current(&mut self) {
+            if self.resolve_fbo != 0 {
+                if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::DeleteFramebuffers) {
+                    let f: GlDeleteFramebuffersFn = core::mem::transmute(p.as_ptr());
+                    f(1, &self.resolve_fbo);
+                }
+                self.resolve_fbo = 0;
+            }
+            if self.resolve_tex != 0 {
+                if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_DELETE_TEXTURES) {
+                    let f: GlDeleteTexturesFn = core::mem::transmute(p.as_ptr());
+                    f(1, &self.resolve_tex);
+                }
+                self.resolve_tex = 0;
+            }
+            let has_queries = self.queries.iter().any(|&q| q != 0);
+            if has_queries {
+                if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::DeleteQueries) {
+                    let f: GlDeleteQueriesFn = core::mem::transmute(p.as_ptr());
+                    f(self.queries.len() as i32, self.queries.as_ptr());
+                }
+                self.queries = [0; TIMESTAMP_RING_DEPTH * 2];
+            }
+        }
+    }
+
+    pub struct RealGlBackend<'a> {
+        pub objects: &'a mut ProxyGlObjects,
+    }
+
+    impl RealGlBackend<'_> {
+        unsafe fn get_int(&self, pname: u32) -> i32 {
+            let mut val = 0i32;
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_INTEGERV) {
+                let f: GlGetIntegervFn = core::mem::transmute(p.as_ptr());
+                f(pname, &mut val);
+            }
+            val
+        }
+
+        unsafe fn get_float(&self, pname: u32) -> f32 {
+            let mut val = 0.0f32;
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_FLOATV) {
+                let f: GlGetFloatvFn = core::mem::transmute(p.as_ptr());
+                f(pname, &mut val);
+            }
+            val
+        }
+
+        unsafe fn get_bool(&self, pname: u32) -> bool {
+            let mut val = 0u8;
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_BOOLEANV) {
+                let f: GlGetBooleanvFn = core::mem::transmute(p.as_ptr());
+                f(pname, &mut val);
+            }
+            val != 0
+        }
+
+        unsafe fn is_enabled(&self, cap: u32) -> bool {
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_IS_ENABLED) {
+                let f: GlIsEnabledFn = core::mem::transmute(p.as_ptr());
+                return f(cap) != 0;
+            }
+            false
+        }
+
+        unsafe fn pixel_storei(&self, pname: u32, val: i32) {
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_PIXEL_STOREI) {
+                let f: GlPixelStoreiFn = core::mem::transmute(p.as_ptr());
+                f(pname, val);
+            }
+        }
+
+        unsafe fn pixel_transferf(&self, pname: u32, val: f32) {
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_PIXEL_TRANSFERF) {
+                let f: GlPixelTransferfFn = core::mem::transmute(p.as_ptr());
+                f(pname, val);
+            }
+        }
+
+        unsafe fn pixel_transferi(&self, pname: u32, val: i32) {
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_PIXEL_TRANSFERI) {
+                let f: GlPixelTransferiFn = core::mem::transmute(p.as_ptr());
+                f(pname, val);
+            }
+        }
+
+        unsafe fn bind_buffer(&self, target: u32, buffer: u32) {
+            if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::BindBuffer) {
+                let f: GlBindBufferFn = core::mem::transmute(p.as_ptr());
+                f(target, buffer);
+            }
+        }
+
+        unsafe fn bind_framebuffer(&self, target: u32, fbo: u32) {
+            if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::BindFramebuffer) {
+                let f: GlBindFramebufferFn = core::mem::transmute(p.as_ptr());
+                f(target, fbo);
+            }
+        }
+
+        unsafe fn gl_version(&self) -> (i32, i32) {
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_STRING) {
+                let f: GlGetStringFn = core::mem::transmute(p.as_ptr());
+                let ptr = f(GL_VERSION);
+                if !ptr.is_null() {
+                    let s = CStr::from_ptr(ptr.cast()).to_string_lossy();
+                    if let Some((maj, min)) = crate::hooks::parse_gl_version(&s) {
+                        if maj >= 3 {
+                            return (
+                                self.get_int(GL_MAJOR_VERSION),
+                                self.get_int(GL_MINOR_VERSION),
+                            );
+                        }
+                        return (maj, min);
+                    }
+                }
+            }
+            (1, 1)
+        }
+
+        unsafe fn has_extension(&self, name: &str) -> bool {
+            let (major, _) = self.gl_version();
+            if major >= 3 {
+                if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::GetStringi) {
+                    let f: GlGetStringiFn = core::mem::transmute(p.as_ptr());
+                    let count = self.get_int(GL_NUM_EXTENSIONS).max(0) as u32;
+                    for i in 0..count {
+                        let ptr = f(GL_EXTENSIONS, i);
+                        if !ptr.is_null() && CStr::from_ptr(ptr.cast()).to_string_lossy() == name {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_STRING) {
+                let f: GlGetStringFn = core::mem::transmute(p.as_ptr());
+                let ptr = f(GL_EXTENSIONS);
+                if !ptr.is_null() {
+                    return CStr::from_ptr(ptr.cast())
+                        .to_string_lossy()
+                        .split_whitespace()
+                        .any(|e| e == name);
+                }
+            }
+            false
+        }
+    }
+
+    impl GlProbeBackend for RealGlBackend<'_> {
+        fn supports_query_buffer_object(&self) -> bool {
+            unsafe {
+                let ver = self.gl_version();
+                ver >= (4, 4) || self.has_extension("GL_ARB_query_buffer_object")
+            }
+        }
+
+        fn snapshot_state(&mut self) -> GlStateSnapshot {
+            unsafe {
+                let ver = self.gl_version();
+                let mut vp = [0i32; 4];
+                let mut sc = [0i32; 4];
+                let mut pm = [0i32; 2];
+                if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_INTEGERV) {
+                    let f: GlGetIntegervFn = core::mem::transmute(p.as_ptr());
+                    f(GL_VIEWPORT, vp.as_mut_ptr());
+                    f(GL_SCISSOR_BOX, sc.as_mut_ptr());
+                    f(GL_POLYGON_MODE, pm.as_mut_ptr());
+                }
+                let mut dr_pair = [0.0f32; 2];
+                if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_FLOATV) {
+                    let f: GlGetFloatvFn = core::mem::transmute(p.as_ptr());
+                    f(GL_DEPTH_RANGE, dr_pair.as_mut_ptr());
+                }
+                let dr = [dr_pair[0] as f64, dr_pair[1] as f64];
+                let cd = self.get_float(GL_DEPTH_CLEAR_VALUE) as f64;
+
+                let (draw_fbo, read_fbo, framebuffer_srgb, vao) = if ver >= (3, 0) {
+                    (
+                        self.get_int(GL_DRAW_FRAMEBUFFER_BINDING) as u32,
+                        self.get_int(GL_READ_FRAMEBUFFER_BINDING) as u32,
+                        self.is_enabled(GL_FRAMEBUFFER_SRGB),
+                        self.get_int(GL_VERTEX_ARRAY_BINDING) as u32,
+                    )
+                } else {
+                    (0, 0, false, 0)
+                };
+                let program = if ver >= (2, 0) {
+                    self.get_int(GL_CURRENT_PROGRAM) as u32
+                } else {
+                    0
+                };
+                let (clip_origin, clip_depth_mode) = if ver >= (4, 5) {
+                    (
+                        self.get_int(GL_CLIP_ORIGIN) as u32,
+                        self.get_int(GL_CLIP_DEPTH_MODE) as u32,
+                    )
+                } else {
+                    (0, 0)
+                };
+
+                GlStateSnapshot {
+                    draw_fbo,
+                    read_fbo,
+                    viewport: vp,
+                    scissor: sc,
+                    scissor_test: self.is_enabled(GL_SCISSOR_TEST),
+                    depth_test: self.is_enabled(GL_DEPTH_TEST),
+                    depth_mask: self.get_bool(GL_DEPTH_WRITEMASK),
+                    depth_func: self.get_int(GL_DEPTH_FUNC) as u32,
+                    depth_range: dr,
+                    clear_depth: cd,
+                    stencil_test: self.is_enabled(GL_STENCIL_TEST),
+                    blend: self.is_enabled(GL_BLEND),
+                    framebuffer_srgb,
+                    polygon_mode: pm[0] as u32,
+                    program,
+                    vao,
+                    clip_origin,
+                    clip_depth_mode,
+                }
+            }
+        }
+
+        fn query_sample_buffers(&mut self, _fbo: u32) -> (i32, i32) {
+            unsafe {
+                if self.gl_version() >= (1, 3) {
+                    (self.get_int(GL_SAMPLE_BUFFERS), self.get_int(GL_SAMPLES))
+                } else {
+                    (0, 0)
+                }
+            }
+        }
+
+        fn save_and_bind_read_fbo(&mut self, fbo: u32) -> Option<u32> {
+            unsafe {
+                if self.gl_version() < (3, 0) {
+                    return None;
+                }
+                let prev = self.get_int(GL_READ_FRAMEBUFFER_BINDING) as u32;
+                if prev != fbo {
+                    self.bind_framebuffer(GL_READ_FRAMEBUFFER, fbo);
+                }
+                Some(prev)
+            }
+        }
+
+        fn restore_read_fbo(&mut self, prev: u32) {
+            unsafe {
+                if self.gl_version() >= (3, 0) {
+                    self.bind_framebuffer(GL_READ_FRAMEBUFFER, prev);
+                }
+            }
+        }
+
+        fn query_color_encoding(&mut self, fbo: u32) -> u32 {
+            unsafe {
+                if self.gl_version() < (3, 0) {
+                    return 0;
+                }
+                let mut enc = 0i32;
+                if let Some(p) =
+                    gl_dispatch::resolve_internal(InternalProcId::GetFramebufferAttachmentParamiv)
+                {
+                    let f: GlGetFbAttParamivFn = core::mem::transmute(p.as_ptr());
+                    let att = if fbo == 0 {
+                        GL_BACK
+                    } else {
+                        GL_COLOR_ATTACHMENT0
+                    };
+                    f(
+                        GL_READ_FRAMEBUFFER,
+                        att,
+                        GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
+                        &mut enc,
+                    );
+                }
+                enc as u32
+            }
+        }
+
+        fn query_attachment(&mut self, fbo: u32, attachment: u32) -> AttachmentInfo {
+            if fbo == 0 {
+                unsafe {
+                    let object_type = if attachment == GL_DEPTH_ATTACHMENT {
+                        let ver = self.gl_version();
+                        if ver >= (3, 0) {
+                            let mut obj_type = 0i32;
+                            if let Some(p) = gl_dispatch::resolve_internal(
+                                InternalProcId::GetFramebufferAttachmentParamiv,
+                            ) {
+                                let f: GlGetFbAttParamivFn = core::mem::transmute(p.as_ptr());
+                                f(
+                                    GL_READ_FRAMEBUFFER,
+                                    GL_DEPTH,
+                                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                                    &mut obj_type,
+                                );
+                            }
+                            if obj_type != 0 {
+                                AttachmentObjectType::DefaultFramebuffer
+                            } else {
+                                AttachmentObjectType::None
+                            }
+                        } else if self.get_int(GL_DEPTH_BITS) > 0 {
+                            AttachmentObjectType::DefaultFramebuffer
+                        } else {
+                            AttachmentObjectType::None
+                        }
+                    } else {
+                        AttachmentObjectType::DefaultFramebuffer
+                    };
+                    return AttachmentInfo {
+                        object_type,
+                        name: 0,
+                        width: 0,
+                        height: 0,
+                        internal_format: 0,
+                        samples: 0,
+                    };
+                }
+            }
+            unsafe {
+                let ver = self.gl_version();
+                if ver < (3, 0) {
+                    return AttachmentInfo {
+                        object_type: AttachmentObjectType::None,
+                        name: 0,
+                        width: 0,
+                        height: 0,
+                        internal_format: 0,
+                        samples: 0,
+                    };
+                }
+                let Some(p) =
+                    gl_dispatch::resolve_internal(InternalProcId::GetFramebufferAttachmentParamiv)
+                else {
+                    return AttachmentInfo {
+                        object_type: AttachmentObjectType::None,
+                        name: 0,
+                        width: 0,
+                        height: 0,
+                        internal_format: 0,
+                        samples: 0,
+                    };
+                };
+                let f: GlGetFbAttParamivFn = core::mem::transmute(p.as_ptr());
+                let mut obj_type = 0i32;
+                let mut obj_name = 0i32;
+                f(
+                    GL_DRAW_FRAMEBUFFER,
+                    attachment,
+                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                    &mut obj_type,
+                );
+                if obj_type == 0 {
+                    return AttachmentInfo {
+                        object_type: AttachmentObjectType::None,
+                        name: 0,
+                        width: 0,
+                        height: 0,
+                        internal_format: 0,
+                        samples: 0,
+                    };
+                }
+                f(
+                    GL_DRAW_FRAMEBUFFER,
+                    attachment,
+                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                    &mut obj_name,
+                );
+                match obj_type as u32 {
+                    GL_TEXTURE => {
+                        let tex = obj_name as u32;
+                        let (mut w, mut h, mut fmt, mut s) = (0, 0, 0, 0);
+                        // Prefer GL 4.5 DSA queries to avoid binding mismatch errors.
+                        if ver >= (4, 5) {
+                            if let (Some(gtp), Some(gtlp)) = (
+                                gl_dispatch::resolve_internal(
+                                    InternalProcId::GetTextureParameteriv,
+                                ),
+                                gl_dispatch::resolve_internal(
+                                    InternalProcId::GetTextureLevelParameteriv,
+                                ),
+                            ) {
+                                let get_tp: GlGetTextureParamivFn =
+                                    core::mem::transmute(gtp.as_ptr());
+                                let get_tlp: GlGetTextureLevelParamivFn =
+                                    core::mem::transmute(gtlp.as_ptr());
+                                let mut target = 0i32;
+                                get_tp(tex, GL_TEXTURE_TARGET, &mut target);
+                                let is_msaa = target as u32 == GL_TEXTURE_2D_MULTISAMPLE;
+                                get_tlp(tex, 0, GL_TEXTURE_WIDTH, &mut w);
+                                get_tlp(tex, 0, GL_TEXTURE_HEIGHT, &mut h);
+                                get_tlp(tex, 0, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
+                                if is_msaa {
+                                    get_tlp(tex, 0, GL_TEXTURE_SAMPLES, &mut s);
+                                }
+                                return AttachmentInfo {
+                                    object_type: if is_msaa {
+                                        AttachmentObjectType::Texture2DMultisample
+                                    } else {
+                                        AttachmentObjectType::Texture2D
+                                    },
+                                    name: tex,
+                                    width: w,
+                                    height: h,
+                                    internal_format: fmt as u32,
+                                    samples: s,
+                                };
+                            }
+                        }
+
+                        // Pre-4.5 fallback: match target/binding against MSAA sample count.
+                        let (sample_buffers, _) = self.query_sample_buffers(fbo);
+                        let is_msaa = sample_buffers > 0 && ver >= (3, 2);
+                        let (target, binding_pname) = if is_msaa {
+                            (GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_BINDING_2D_MULTISAMPLE)
+                        } else {
+                            (GL_TEXTURE_2D, GL_TEXTURE_BINDING_2D)
+                        };
+                        let prev = self.get_int(binding_pname) as u32;
+                        if let (Some(bt), Some(gt)) = (
+                            try_resolve_probe_export_ptr(IDX_GL_BIND_TEXTURE),
+                            try_resolve_probe_export_ptr(IDX_GL_GET_TEX_LEVEL_PARAMETERIV),
+                        ) {
+                            let bind: GlBindTextureFn = core::mem::transmute(bt.as_ptr());
+                            let get_lvl: GlGetTexLevelParamivFn = core::mem::transmute(gt.as_ptr());
+                            bind(target, tex);
+                            get_lvl(target, 0, GL_TEXTURE_WIDTH, &mut w);
+                            get_lvl(target, 0, GL_TEXTURE_HEIGHT, &mut h);
+                            get_lvl(target, 0, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
+                            if is_msaa {
+                                get_lvl(target, 0, GL_TEXTURE_SAMPLES, &mut s);
+                            }
+                            bind(target, prev);
+                        }
+                        AttachmentInfo {
+                            object_type: if is_msaa {
+                                AttachmentObjectType::Texture2DMultisample
+                            } else {
+                                AttachmentObjectType::Texture2D
+                            },
+                            name: tex,
+                            width: w,
+                            height: h,
+                            internal_format: fmt as u32,
+                            samples: s,
+                        }
+                    }
+                    GL_RENDERBUFFER => {
+                        let (mut w, mut h, mut fmt, mut s) = (0, 0, 0, 0);
+                        if let Some(rp) =
+                            gl_dispatch::resolve_internal(InternalProcId::GetRenderbufferParamiv)
+                        {
+                            let prev_rb = self.get_int(GL_RENDERBUFFER_BINDING) as u32;
+                            let bind_rb_ptr =
+                                gl_dispatch::resolve_internal(InternalProcId::BindRenderbuffer);
+                            if let Some(bp) = bind_rb_ptr {
+                                let bind_rb: GlBindRenderbufferFn =
+                                    core::mem::transmute(bp.as_ptr());
+                                bind_rb(GL_RENDERBUFFER, obj_name as u32);
+                            }
+                            let get_rb: GlGetRbParamivFn = core::mem::transmute(rp.as_ptr());
+                            get_rb(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &mut w);
+                            get_rb(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &mut h);
+                            get_rb(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &mut fmt);
+                            get_rb(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &mut s);
+                            if let Some(bp) = bind_rb_ptr {
+                                let bind_rb: GlBindRenderbufferFn =
+                                    core::mem::transmute(bp.as_ptr());
+                                bind_rb(GL_RENDERBUFFER, prev_rb);
+                            }
+                        }
+                        AttachmentInfo {
+                            object_type: AttachmentObjectType::Renderbuffer,
+                            name: obj_name as u32,
+                            width: w,
+                            height: h,
+                            internal_format: fmt as u32,
+                            samples: s,
+                        }
+                    }
+                    _ => AttachmentInfo {
+                        object_type: AttachmentObjectType::None,
+                        name: obj_name as u32,
+                        width: 0,
+                        height: 0,
+                        internal_format: 0,
+                        samples: 0,
+                    },
+                }
+            }
+        }
+
+        fn save_readback_state(&mut self) -> ReadbackState {
+            unsafe {
+                let ver = self.gl_version();
+                let (read_fbo, clamp_read_color) = if ver >= (3, 0) {
+                    (
+                        self.get_int(GL_READ_FRAMEBUFFER_BINDING) as u32,
+                        self.get_int(GL_CLAMP_READ_COLOR),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let pixel_pack_buffer = if ver >= (2, 1) {
+                    self.get_int(GL_PIXEL_PACK_BUFFER_BINDING) as u32
+                } else {
+                    0
+                };
+                let (pack_image_height, pack_skip_images) = if ver >= (1, 2) {
+                    (
+                        self.get_int(GL_PACK_IMAGE_HEIGHT),
+                        self.get_int(GL_PACK_SKIP_IMAGES),
+                    )
+                } else {
+                    (0, 0)
+                };
+                ReadbackState {
+                    read_fbo,
+                    read_buffer: self.get_int(GL_READ_BUFFER) as u32,
+                    pixel_pack_buffer,
+                    pack_alignment: self.get_int(GL_PACK_ALIGNMENT),
+                    pack_row_length: self.get_int(GL_PACK_ROW_LENGTH),
+                    pack_image_height,
+                    pack_skip_pixels: self.get_int(GL_PACK_SKIP_PIXELS),
+                    pack_skip_rows: self.get_int(GL_PACK_SKIP_ROWS),
+                    pack_skip_images,
+                    pack_swap_bytes: self.get_int(GL_PACK_SWAP_BYTES),
+                    pack_lsb_first: self.get_int(GL_PACK_LSB_FIRST),
+                    clamp_read_color,
+                    map_color: self.get_int(GL_MAP_COLOR),
+                    map_stencil: self.get_int(GL_MAP_STENCIL),
+                    red_scale: self.get_float(GL_RED_SCALE),
+                    green_scale: self.get_float(GL_GREEN_SCALE),
+                    blue_scale: self.get_float(GL_BLUE_SCALE),
+                    alpha_scale: self.get_float(GL_ALPHA_SCALE),
+                    depth_scale: self.get_float(GL_DEPTH_SCALE),
+                    red_bias: self.get_float(GL_RED_BIAS),
+                    green_bias: self.get_float(GL_GREEN_BIAS),
+                    blue_bias: self.get_float(GL_BLUE_BIAS),
+                    alpha_bias: self.get_float(GL_ALPHA_BIAS),
+                    depth_bias: self.get_float(GL_DEPTH_BIAS),
+                }
+            }
+        }
+
+        fn neutralize_readback_state(&mut self) {
+            unsafe {
+                let ver = self.gl_version();
+                if ver >= (2, 1) {
+                    self.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+                }
+                self.pixel_storei(GL_PACK_ALIGNMENT, 1);
+                self.pixel_storei(GL_PACK_ROW_LENGTH, 0);
+                self.pixel_storei(GL_PACK_SKIP_PIXELS, 0);
+                self.pixel_storei(GL_PACK_SKIP_ROWS, 0);
+                if ver >= (1, 2) {
+                    self.pixel_storei(GL_PACK_IMAGE_HEIGHT, 0);
+                    self.pixel_storei(GL_PACK_SKIP_IMAGES, 0);
+                }
+                self.pixel_storei(GL_PACK_SWAP_BYTES, 0);
+                self.pixel_storei(GL_PACK_LSB_FIRST, 0);
+                if ver >= (3, 0) {
+                    if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::ClampColor) {
+                        let clamp: GlClampColorFn = core::mem::transmute(p.as_ptr());
+                        clamp(GL_CLAMP_READ_COLOR, GL_FALSE as u32);
+                    }
+                }
+                self.pixel_transferi(GL_MAP_COLOR, 0);
+                self.pixel_transferi(GL_MAP_STENCIL, 0);
+                for s in [
+                    GL_RED_SCALE,
+                    GL_GREEN_SCALE,
+                    GL_BLUE_SCALE,
+                    GL_ALPHA_SCALE,
+                    GL_DEPTH_SCALE,
+                ] {
+                    self.pixel_transferf(s, 1.0);
+                }
+                for b in [
+                    GL_RED_BIAS,
+                    GL_GREEN_BIAS,
+                    GL_BLUE_BIAS,
+                    GL_ALPHA_BIAS,
+                    GL_DEPTH_BIAS,
+                ] {
+                    self.pixel_transferf(b, 0.0);
+                }
+            }
+        }
+
+        fn restore_readback_state(&mut self, state: &ReadbackState) {
+            unsafe {
+                let ver = self.gl_version();
+                self.pixel_transferi(GL_MAP_COLOR, state.map_color);
+                self.pixel_transferi(GL_MAP_STENCIL, state.map_stencil);
+                self.pixel_transferf(GL_RED_SCALE, state.red_scale);
+                self.pixel_transferf(GL_GREEN_SCALE, state.green_scale);
+                self.pixel_transferf(GL_BLUE_SCALE, state.blue_scale);
+                self.pixel_transferf(GL_ALPHA_SCALE, state.alpha_scale);
+                self.pixel_transferf(GL_DEPTH_SCALE, state.depth_scale);
+                self.pixel_transferf(GL_RED_BIAS, state.red_bias);
+                self.pixel_transferf(GL_GREEN_BIAS, state.green_bias);
+                self.pixel_transferf(GL_BLUE_BIAS, state.blue_bias);
+                self.pixel_transferf(GL_ALPHA_BIAS, state.alpha_bias);
+                self.pixel_transferf(GL_DEPTH_BIAS, state.depth_bias);
+                if ver >= (3, 0) {
+                    if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::ClampColor) {
+                        let clamp: GlClampColorFn = core::mem::transmute(p.as_ptr());
+                        clamp(GL_CLAMP_READ_COLOR, state.clamp_read_color as u32);
+                    }
+                }
+                self.pixel_storei(GL_PACK_ALIGNMENT, state.pack_alignment);
+                self.pixel_storei(GL_PACK_ROW_LENGTH, state.pack_row_length);
+                self.pixel_storei(GL_PACK_SKIP_PIXELS, state.pack_skip_pixels);
+                self.pixel_storei(GL_PACK_SKIP_ROWS, state.pack_skip_rows);
+                if ver >= (1, 2) {
+                    self.pixel_storei(GL_PACK_IMAGE_HEIGHT, state.pack_image_height);
+                    self.pixel_storei(GL_PACK_SKIP_IMAGES, state.pack_skip_images);
+                }
+                self.pixel_storei(GL_PACK_SWAP_BYTES, state.pack_swap_bytes);
+                self.pixel_storei(GL_PACK_LSB_FIRST, state.pack_lsb_first);
+                if ver >= (2, 1) {
+                    self.bind_buffer(GL_PIXEL_PACK_BUFFER, state.pixel_pack_buffer);
+                }
+                if ver >= (3, 0) {
+                    self.bind_framebuffer(GL_READ_FRAMEBUFFER, state.read_fbo);
+                }
+            }
+        }
+
+        fn save_msaa_resolve_state(&mut self) -> MsaaResolveState {
+            unsafe {
+                let ver = self.gl_version();
+                let scissor_test_0 = if ver >= (3, 0) {
+                    if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::IsEnabledi) {
+                        let f: GlIsEnablediFn = core::mem::transmute(p.as_ptr());
+                        f(GL_SCISSOR_TEST, 0) != 0
+                    } else {
+                        self.is_enabled(GL_SCISSOR_TEST)
+                    }
+                } else {
+                    self.is_enabled(GL_SCISSOR_TEST)
+                };
+                let (draw_fbo, framebuffer_srgb) = if ver >= (3, 0) {
+                    (
+                        self.get_int(GL_DRAW_FRAMEBUFFER_BINDING) as u32,
+                        self.is_enabled(GL_FRAMEBUFFER_SRGB),
+                    )
+                } else {
+                    (0, false)
+                };
+                let pixel_unpack_buffer = if ver >= (2, 1) {
+                    self.get_int(GL_PIXEL_UNPACK_BUFFER_BINDING) as u32
+                } else {
+                    0
+                };
+                MsaaResolveState {
+                    draw_fbo,
+                    scissor_test_0,
+                    framebuffer_srgb,
+                    texture_2d: self.get_int(GL_TEXTURE_BINDING_2D) as u32,
+                    pixel_unpack_buffer,
+                    unpack_alignment: self.get_int(GL_UNPACK_ALIGNMENT),
+                    unpack_row_length: self.get_int(GL_UNPACK_ROW_LENGTH),
+                    unpack_skip_pixels: self.get_int(GL_UNPACK_SKIP_PIXELS),
+                    unpack_skip_rows: self.get_int(GL_UNPACK_SKIP_ROWS),
+                }
+            }
+        }
+
+        fn neutralize_msaa_resolve_state(&mut self) {
+            unsafe {
+                let ver = self.gl_version();
+                // Use glDisablei(GL_SCISSOR_TEST, 0) so other scissor indices stay untouched.
+                if ver >= (3, 0) {
+                    if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::Disablei) {
+                        let f: GlDisableiFn = core::mem::transmute(p.as_ptr());
+                        f(GL_SCISSOR_TEST, 0);
+                    }
+                    if let Some(p) = try_resolve_probe_export_ptr(crate::exports::IDX_GL_DISABLE) {
+                        let f: GlDisableFn = core::mem::transmute(p.as_ptr());
+                        f(GL_FRAMEBUFFER_SRGB);
+                    }
+                }
+                if ver >= (2, 1) {
+                    self.bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                }
+                self.pixel_storei(GL_UNPACK_ALIGNMENT, 1);
+                self.pixel_storei(GL_UNPACK_ROW_LENGTH, 0);
+                self.pixel_storei(GL_UNPACK_SKIP_PIXELS, 0);
+                self.pixel_storei(GL_UNPACK_SKIP_ROWS, 0);
+            }
+        }
+
+        fn restore_msaa_resolve_state(&mut self, state: &MsaaResolveState) {
+            unsafe {
+                let ver = self.gl_version();
+                if ver >= (3, 0) {
+                    if state.framebuffer_srgb {
+                        if let Some(p) = try_resolve_probe_export_ptr(crate::exports::IDX_GL_ENABLE)
+                        {
+                            let f: GlEnableFn = core::mem::transmute(p.as_ptr());
+                            f(GL_FRAMEBUFFER_SRGB);
+                        }
+                    }
+                    if state.scissor_test_0 {
+                        if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::Enablei) {
+                            let f: GlEnableiFn = core::mem::transmute(p.as_ptr());
+                            f(GL_SCISSOR_TEST, 0);
+                        }
+                    }
+                }
+                if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_BIND_TEXTURE) {
+                    let f: GlBindTextureFn = core::mem::transmute(p.as_ptr());
+                    f(GL_TEXTURE_2D, state.texture_2d);
+                }
+                self.pixel_storei(GL_UNPACK_ALIGNMENT, state.unpack_alignment);
+                self.pixel_storei(GL_UNPACK_ROW_LENGTH, state.unpack_row_length);
+                self.pixel_storei(GL_UNPACK_SKIP_PIXELS, state.unpack_skip_pixels);
+                self.pixel_storei(GL_UNPACK_SKIP_ROWS, state.unpack_skip_rows);
+                if ver >= (2, 1) {
+                    self.bind_buffer(GL_PIXEL_UNPACK_BUFFER, state.pixel_unpack_buffer);
+                }
+                if ver >= (3, 0) {
+                    self.bind_framebuffer(GL_DRAW_FRAMEBUFFER, state.draw_fbo);
+                }
+            }
+        }
+
+        fn ensure_msaa_resolve_target(
+            &mut self,
+            width: i32,
+            height: i32,
+            internal_format: u32,
+        ) -> u32 {
+            unsafe {
+                if self.objects.resolve_fbo != 0
+                    && self.objects.resolve_w == width
+                    && self.objects.resolve_h == height
+                    && self.objects.resolve_fmt == internal_format
+                {
+                    return self.objects.resolve_fbo;
+                }
+                let (Some(gen_tex), Some(bind_tex), Some(tex_img)) = (
+                    try_resolve_probe_export_ptr(IDX_GL_GEN_TEXTURES),
+                    try_resolve_probe_export_ptr(IDX_GL_BIND_TEXTURE),
+                    try_resolve_probe_export_ptr(IDX_GL_TEX_IMAGE_2D),
+                ) else {
+                    return 0;
+                };
+                let (Some(gen_fbo), Some(fb_tex)) = (
+                    gl_dispatch::resolve_internal(InternalProcId::GenFramebuffers),
+                    gl_dispatch::resolve_internal(InternalProcId::FramebufferTexture2D),
+                ) else {
+                    return 0;
+                };
+
+                if self.objects.resolve_fbo == 0 {
+                    let f: GlGenFramebuffersFn = core::mem::transmute(gen_fbo.as_ptr());
+                    f(1, &mut self.objects.resolve_fbo);
+                }
+                if self.objects.resolve_tex == 0 {
+                    let f: GlGenTexturesFn = core::mem::transmute(gen_tex.as_ptr());
+                    f(1, &mut self.objects.resolve_tex);
+                }
+                let bind: GlBindTextureFn = core::mem::transmute(bind_tex.as_ptr());
+                bind(GL_TEXTURE_2D, self.objects.resolve_tex);
+                let img: GlTexImage2DFn = core::mem::transmute(tex_img.as_ptr());
+                img(
+                    GL_TEXTURE_2D,
+                    0,
+                    internal_format as i32,
+                    width,
+                    height,
+                    0,
+                    GL_RGBA,
+                    GL_FLOAT,
+                    core::ptr::null(),
+                );
+                self.bind_framebuffer(GL_DRAW_FRAMEBUFFER, self.objects.resolve_fbo);
+                let attach: GlFramebufferTex2DFn = core::mem::transmute(fb_tex.as_ptr());
+                attach(
+                    GL_DRAW_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    self.objects.resolve_tex,
+                    0,
+                );
+                self.objects.resolve_w = width;
+                self.objects.resolve_h = height;
+                self.objects.resolve_fmt = internal_format;
+                self.objects.resolve_fbo
+            }
+        }
+
+        fn blit_resolve_color(
+            &mut self,
+            src_fbo: u32,
+            dst_fbo: u32,
+            width: i32,
+            height: i32,
+        ) -> bool {
+            unsafe {
+                let Some(p) = gl_dispatch::resolve_internal(InternalProcId::BlitFramebuffer) else {
+                    return false;
+                };
+                self.bind_framebuffer(GL_READ_FRAMEBUFFER, src_fbo);
+                self.bind_framebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo);
+                let blit: GlBlitFramebufferFn = core::mem::transmute(p.as_ptr());
+                blit(
+                    0,
+                    0,
+                    width,
+                    height,
+                    0,
+                    0,
+                    width,
+                    height,
+                    GL_COLOR_BUFFER_BIT,
+                    GL_NEAREST,
+                );
+                self.bind_framebuffer(GL_READ_FRAMEBUFFER, dst_fbo);
+                true
+            }
+        }
+
+        fn read_color_grid_rgba(&mut self, width: i32, height: i32) -> Option<Vec<f32>> {
+            unsafe {
+                let p = try_resolve_probe_export_ptr(IDX_GL_READ_PIXELS)?;
+                let read: GlReadPixelsFn = core::mem::transmute(p.as_ptr());
+                let mut out = Vec::with_capacity(25 * 4);
+                let mut px = [0.0f32; 4];
+                for gy in 0..5 {
+                    let y = ((gy * 2 + 1) * height) / 10;
+                    for gx in 0..5 {
+                        let x = ((gx * 2 + 1) * width) / 10;
+                        read(x, y, 1, 1, GL_RGBA, GL_FLOAT, px.as_mut_ptr().cast());
+                        out.extend_from_slice(&px);
+                    }
+                }
+                Some(out)
+            }
+        }
+
+        fn read_depth_grid(&mut self, width: i32, height: i32) -> Option<Vec<f32>> {
+            unsafe {
+                let p = try_resolve_probe_export_ptr(IDX_GL_READ_PIXELS)?;
+                let read: GlReadPixelsFn = core::mem::transmute(p.as_ptr());
+                let coords = [
+                    (0, 0),
+                    (width.saturating_sub(1), 0),
+                    (0, height.saturating_sub(1)),
+                    (width.saturating_sub(1), height.saturating_sub(1)),
+                    (width / 2, height / 2),
+                ];
+                let mut out = Vec::with_capacity(coords.len());
+                for (x, y) in coords {
+                    let mut d = 0.0f32;
+                    read(
+                        x,
+                        y,
+                        1,
+                        1,
+                        GL_DEPTH_COMPONENT,
+                        GL_FLOAT,
+                        (&mut d as *mut f32).cast(),
+                    );
+                    out.push(d);
+                }
+                Some(out)
+            }
+        }
+
+        fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo> {
+            unsafe {
+                let gp = gl_dispatch::resolve_internal(InternalProcId::GetProgramiv)?;
+                let gu = gl_dispatch::resolve_internal(InternalProcId::GetActiveUniform)?;
+                let get_prog: GlGetProgramivFn = core::mem::transmute(gp.as_ptr());
+                let get_uni: GlGetActiveUniformFn = core::mem::transmute(gu.as_ptr());
+
+                let mut count = 0i32;
+                get_prog(program, GL_ACTIVE_UNIFORMS, &mut count);
+                let limit = count.clamp(0, 64) as u32;
+                let mut candidates = Vec::new();
+                let mut name_buf = [0u8; 128];
+                for i in 0..limit {
+                    let mut len = 0i32;
+                    let mut size = 0i32;
+                    let mut ty = 0u32;
+                    get_uni(
+                        program,
+                        i,
+                        name_buf.len() as i32,
+                        &mut len,
+                        &mut size,
+                        &mut ty,
+                        name_buf.as_mut_ptr(),
+                    );
+                    if len > 0 {
+                        let name = String::from_utf8_lossy(&name_buf[..len as usize]);
+                        let low = name.to_ascii_lowercase();
+                        if low.contains("view")
+                            || low.contains("proj")
+                            || low.contains("sun")
+                            || low.contains("light")
+                            || low.contains("cam")
+                        {
+                            candidates.push(format!("{name} (type={ty:#x}, size={size})"));
+                        }
+                    }
+                }
+                Some(ProgramInfo {
+                    program,
+                    uniform_count: count,
+                    candidates,
+                })
+            }
+        }
+
+        fn save_query_buffer_binding(&mut self) -> u32 {
+            unsafe { self.get_int(GL_QUERY_BUFFER_BINDING) as u32 }
+        }
+
+        fn set_query_buffer_binding(&mut self, buffer: u32) {
+            unsafe { self.bind_buffer(GL_QUERY_BUFFER, buffer) }
+        }
+
+        fn emit_timestamp_pair(&mut self, slot: usize) -> Option<(u32, u32)> {
+            unsafe {
+                let gq = gl_dispatch::resolve_internal(InternalProcId::GenQueries)?;
+                let qc = gl_dispatch::resolve_internal(InternalProcId::QueryCounter)?;
+                if self.objects.queries[slot * 2] == 0 {
+                    let gen: GlGenQueriesFn = core::mem::transmute(gq.as_ptr());
+                    gen(2, &mut self.objects.queries[slot * 2]);
+                }
+                let begin_q = self.objects.queries[slot * 2];
+                let end_q = self.objects.queries[slot * 2 + 1];
+                let counter: GlQueryCounterFn = core::mem::transmute(qc.as_ptr());
+                counter(begin_q, GL_TIMESTAMP);
+                counter(end_q, GL_TIMESTAMP);
+                Some((begin_q, end_q))
+            }
+        }
+
+        fn poll_timestamp_pair(&mut self, begin_q: u32, end_q: u32) -> Option<u64> {
+            unsafe {
+                let av = gl_dispatch::resolve_internal(InternalProcId::GetQueryObjectuiv)?;
+                let res = gl_dispatch::resolve_internal(InternalProcId::GetQueryObjectui64v)?;
+                let get_u32: GlGetQueryObjUivFn = core::mem::transmute(av.as_ptr());
+                let get_u64: GlGetQueryObjUi64vFn = core::mem::transmute(res.as_ptr());
+                let mut avail = 0u32;
+                get_u32(end_q, GL_QUERY_RESULT_AVAILABLE, &mut avail);
+                if avail == 0 {
+                    return None;
+                }
+                let mut t0 = 0u64;
+                let mut t1 = 0u64;
+                get_u64(begin_q, GL_QUERY_RESULT, &mut t0);
+                get_u64(end_q, GL_QUERY_RESULT, &mut t1);
+                Some(t1.saturating_sub(t0))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockGlBackend {
+        snapshot: GlStateSnapshot,
+        snapshot_calls: usize,
+        sample_buffers: i32,
+        samples: i32,
+        qbo_supported: bool,
+        qbo_binding: u32,
+        qbo_ops: Vec<u32>,
+        readback_neutralized: usize,
+        readback_restored: usize,
+        msaa_neutralized: usize,
+        msaa_restored: usize,
+        msaa_blits: usize,
+        read_color_calls: usize,
+        read_depth_calls: usize,
+        color_rgba: Vec<f32>,
+        depths: Vec<f32>,
+        next_query_id: u32,
+        poll_ready: bool,
+    }
+
+    impl Default for MockGlBackend {
+        fn default() -> Self {
+            Self {
+                snapshot: GlStateSnapshot {
+                    draw_fbo: 7,
+                    program: 42,
+                    depth_test: true,
+                    viewport: [0, 0, 1920, 1080],
+                    ..GlStateSnapshot::default()
+                },
+                snapshot_calls: 0,
+                sample_buffers: 0,
+                samples: 0,
+                qbo_supported: true,
+                qbo_binding: 99,
+                qbo_ops: Vec::new(),
+                readback_neutralized: 0,
+                readback_restored: 0,
+                msaa_neutralized: 0,
+                msaa_restored: 0,
+                msaa_blits: 0,
+                read_color_calls: 0,
+                read_depth_calls: 0,
+                color_rgba: vec![0.2, 0.4, 0.6, 1.0, 4.0, 2.0, 1.5, 1.0],
+                depths: vec![0.1, 0.2, 0.5, 0.9, 0.99],
+                next_query_id: 1,
+                poll_ready: true,
+            }
+        }
+    }
+
+    impl GlProbeBackend for MockGlBackend {
+        fn supports_query_buffer_object(&self) -> bool {
+            self.qbo_supported
+        }
+        fn snapshot_state(&mut self) -> GlStateSnapshot {
+            self.snapshot_calls += 1;
+            self.snapshot.clone()
+        }
+        fn query_sample_buffers(&mut self, _fbo: u32) -> (i32, i32) {
+            (self.sample_buffers, self.samples)
+        }
+        fn query_color_encoding(&mut self, _fbo: u32) -> u32 {
+            0x8C40
+        }
+        fn query_attachment(&mut self, fbo: u32, attachment: u32) -> AttachmentInfo {
+            AttachmentInfo {
+                object_type: if attachment == GL_COLOR_ATTACHMENT0 {
+                    AttachmentObjectType::Texture2D
+                } else {
+                    AttachmentObjectType::Renderbuffer
+                },
+                name: fbo * 10 + attachment,
+                width: 1920,
+                height: 1080,
+                internal_format: GL_RGBA16F,
+                samples: self.samples,
+            }
+        }
+        fn save_readback_state(&mut self) -> ReadbackState {
+            ReadbackState::default()
+        }
+        fn neutralize_readback_state(&mut self) {
+            self.readback_neutralized += 1;
+        }
+        fn restore_readback_state(&mut self, _state: &ReadbackState) {
+            self.readback_restored += 1;
+        }
+        fn save_msaa_resolve_state(&mut self) -> MsaaResolveState {
+            MsaaResolveState::default()
+        }
+        fn neutralize_msaa_resolve_state(&mut self) {
+            self.msaa_neutralized += 1;
+        }
+        fn restore_msaa_resolve_state(&mut self, _state: &MsaaResolveState) {
+            self.msaa_restored += 1;
+        }
+        fn ensure_msaa_resolve_target(&mut self, _w: i32, _h: i32, _fmt: u32) -> u32 {
+            55
+        }
+        fn blit_resolve_color(&mut self, _src: u32, _dst: u32, _w: i32, _h: i32) -> bool {
+            self.msaa_blits += 1;
+            true
+        }
+        fn read_color_grid_rgba(&mut self, _w: i32, _h: i32) -> Option<Vec<f32>> {
+            self.read_color_calls += 1;
+            Some(self.color_rgba.clone())
+        }
+        fn read_depth_grid(&mut self, _w: i32, _h: i32) -> Option<Vec<f32>> {
+            self.read_depth_calls += 1;
+            Some(self.depths.clone())
+        }
+        fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo> {
+            Some(ProgramInfo {
+                program,
+                uniform_count: 1,
+                candidates: vec!["uViewProj".to_owned()],
+            })
+        }
+        fn save_query_buffer_binding(&mut self) -> u32 {
+            self.qbo_binding
+        }
+        fn set_query_buffer_binding(&mut self, buffer: u32) {
+            self.qbo_ops.push(buffer);
+            self.qbo_binding = buffer;
+        }
+        fn emit_timestamp_pair(&mut self, _slot: usize) -> Option<(u32, u32)> {
+            let b = self.next_query_id;
+            self.next_query_id += 2;
+            Some((b, b + 1))
+        }
+        fn poll_timestamp_pair(&mut self, _b: u32, _e: u32) -> Option<u64> {
+            self.poll_ready.then_some(123_456)
+        }
+    }
+
+    #[test]
+    fn hotkey_rising_edge_and_foreground_gating_and_scope() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        let primary = PresentScope {
+            hglrc: 0x10,
+            hwnd: 0x20,
+        };
+        let other = PresentScope {
+            hglrc: 0x99,
+            hwnd: 0x88,
+        };
+
+        // Background hotkey press must not arm.
+        tracer.on_present_swap(
+            primary,
+            true,
+            1,
+            1920,
+            1080,
+            true,
+            false,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.state(), TracerState::Idle);
+
+        // Release and press while foreground -> arms on swap 3, captures on swap 4.
+        tracer.on_present_swap(
+            primary,
+            true,
+            2,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        tracer.on_present_swap(
+            primary,
+            true,
+            3,
+            1920,
+            1080,
+            true,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.state(), TracerState::Capturing);
+
+        // Foreign (hglrc, hwnd) present must NOT finalize or reset the trace.
+        let foreign = tracer.on_present_swap(
+            other,
+            true,
+            1,
+            800,
+            600,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert!(foreign.is_none());
+        assert_eq!(tracer.state(), TracerState::Capturing);
+
+        let completed = tracer
+            .on_present_swap(
+                primary,
+                true,
+                4,
+                3840,
+                2160,
+                true,
+                true,
+                0,
+                &mut backend,
+                CoverageReport::default(),
+            )
+            .expect("primary swap completes capture");
+        assert_eq!(completed.frame, 4);
+        assert_eq!(completed.window_width, 3840);
+        assert_eq!(completed.window_height, 2160);
+        assert!(completed.events.iter().any(|e| matches!(
+            e.kind,
+            EventKind::WindowResize {
+                width: 3840,
+                height: 2160
+            }
+        )));
+        assert_eq!(tracer.state(), TracerState::Idle);
+    }
+
+    #[test]
+    fn draw_collapsing_and_truncation_preserve_transitions() {
+        let mut tracer = FrameTracer::new(16);
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(1, &mut backend);
+
+        for _ in 0..40 {
+            tracer.on_draw(
+                EventKind::DrawArrays {
+                    mode: 4,
+                    first: 0,
+                    count: 3,
+                },
+                &mut backend,
+            );
+        }
+        // Critical end-of-frame transition must still be kept.
+        tracer.on_enable(GL_STENCIL_TEST, true);
+        let done = tracer.finalize(CoverageReport::default());
+        assert!(done.events.iter().any(|e| e.kind
+            == EventKind::Enable {
+                cap: GL_STENCIL_TEST
+            }));
+        assert!(done.events.iter().any(|e| e.repeat_count > 1));
+
+        // Force hard overflow to verify truncation reporting.
+        let mut tiny = FrameTracer::new(16);
+        tiny.begin_capture(2, &mut backend);
+        for i in 0..25u32 {
+            tiny.record_event(EventKind::Viewport {
+                x: i as i32,
+                y: 0,
+                w: 100,
+                h: 100,
+            });
+        }
+        let trunc = tiny.finalize(CoverageReport::default());
+        assert!(trunc.truncated);
+        assert!(trunc.dropped_count > 0);
+        assert!(trunc.dropped_seq_range.is_some());
+    }
+
+    #[test]
+    fn display_list_and_pop_attrib_avoid_queries_and_mark_state_dirty() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(1, &mut backend);
+        let snaps_before = backend.snapshot_calls;
+
+        tracer.record_gl_begin(4);
+        tracer.record_state_invalidated("glCallList", EventKind::CallList { list: 3 });
+        tracer.record_state_invalidated("glCallLists", EventKind::CallLists { count: 2 });
+        tracer.record_state_invalidated("glPopAttrib", EventKind::PopAttrib);
+
+        assert_eq!(
+            backend.snapshot_calls, snaps_before,
+            "never query inside glBegin/display lists"
+        );
+        assert!(tracer.is_state_dirty());
+
+        // Next hooked draw re-queries state once.
+        tracer.on_draw(
+            EventKind::DrawElements {
+                mode: 4,
+                count: 6,
+                index_type: 0x1403,
+            },
+            &mut backend,
+        );
+        assert_eq!(backend.snapshot_calls, snaps_before + 1);
+        assert!(!tracer.is_state_dirty());
+    }
+
+    #[test]
+    fn pre_switch_sampling_and_msaa_resolve_rules() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(1, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 0, &mut backend);
+        assert_eq!(backend.readback_neutralized, 1);
+        assert_eq!(backend.readback_restored, 1);
+        assert_eq!(backend.read_color_calls, 1);
+        assert_eq!(backend.read_depth_calls, 1);
+        assert_eq!(tracer.samples[0].reason, SampleReason::BeforeFboSwitch);
+        assert!(
+            tracer.samples[0]
+                .color_stats
+                .as_ref()
+                .expect("color")
+                .pct_above_one
+                > 0.0
+        );
+
+        // MSAA target: must resolve color first and never read depth directly.
+        backend.sample_buffers = 1;
+        backend.samples = 4;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 9, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+        assert_eq!(backend.msaa_neutralized, 1);
+        assert_eq!(backend.msaa_restored, 1);
+        assert_eq!(backend.msaa_blits, 1);
+        assert_eq!(
+            backend.read_depth_calls, 1,
+            "MSAA depth must not be read directly"
+        );
+        assert!(tracer.samples[1].depth_stats.is_none());
+
+        // MSAA + active conditional rendering: skip resolve cleanly.
+        tracer.set_conditional_render_active(true);
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 12, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_blit(
+            [0, 0, 10, 10],
+            [0, 0, 10, 10],
+            GL_COLOR_BUFFER_BIT,
+            GL_NEAREST,
+            &mut backend,
+        );
+        assert_eq!(
+            backend.msaa_blits, 1,
+            "conditional render must skip MSAA resolve"
+        );
+        assert_eq!(
+            tracer.samples[2].note,
+            Some("msaa_resolve_skipped_conditional_render_active")
+        );
+    }
+
+    #[test]
+    fn timestamp_ring_gates_query_buffer_binding_and_tracks_misses() {
+        let mut ring = TimestampRing::new();
+        let mut backend = MockGlBackend {
+            qbo_supported: true,
+            poll_ready: true,
+            ..Default::default()
+        };
+        for _ in 0..(TIMESTAMP_RING_DEPTH + 2) {
+            ring.tick(&mut backend);
+        }
+        assert_eq!(ring.completed_samples, 2);
+        assert_eq!(ring.missed_samples, 0);
+        assert_eq!(ring.last_duration_ns, Some(123_456));
+        assert!(backend.qbo_ops.contains(&0));
+        assert!(backend.qbo_ops.contains(&99));
+
+        // When GL_ARB_query_buffer_object is absent, never touch GL_QUERY_BUFFER_BINDING.
+        let mut legacy = MockGlBackend {
+            qbo_supported: false,
+            poll_ready: false,
+            ..Default::default()
+        };
+        let mut legacy_ring = TimestampRing::new();
+        for _ in 0..(TIMESTAMP_RING_DEPTH + 1) {
+            legacy_ring.tick(&mut legacy);
+        }
+        assert!(legacy.qbo_ops.is_empty());
+        assert_eq!(legacy_ring.missed_samples, 1);
+    }
+
+    #[test]
+    fn trace_on_frame_one_and_pre_swap_sample_avoid_double_sampling() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        let scope = PresentScope {
+            hglrc: 0xA,
+            hwnd: 0xB,
+        };
+
+        // Swap 1 starts capturing frame 1.
+        let first = tracer.on_present_swap(
+            scope,
+            true,
+            1,
+            800,
+            600,
+            false,
+            false,
+            1,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert!(first.is_none());
+        assert_eq!(tracer.state(), TracerState::Capturing);
+
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+
+        // Pre-swap sample captures BeforePresent while backbuffer is still valid.
+        tracer.prepare_present_sample(scope, &mut backend);
+        assert_eq!(backend.read_color_calls, 1);
+
+        // Post-swap finalization must NOT double-sample.
+        let done = tracer
+            .on_present_swap(
+                scope,
+                true,
+                2,
+                800,
+                600,
+                false,
+                false,
+                1,
+                &mut backend,
+                CoverageReport::default(),
+            )
+            .expect("swap 2 finalizes frame 1 capture");
+        assert_eq!(done.frame, 1);
+        assert_eq!(done.samples.len(), 1);
+        assert_eq!(done.samples[0].reason, SampleReason::BeforePresent);
+        assert_eq!(backend.read_color_calls, 1);
+        assert_eq!(tracer.state(), TracerState::Idle);
+    }
+}
