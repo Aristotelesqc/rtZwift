@@ -1,4 +1,4 @@
-# Review notes for the AI Studio rendering report
+# Review notes for the Gemini Helium report in Google AI Studio
 
 > Companion to the [edited AI Studio report](2026-12-29-rendering-research-backlog-ai-studio.md).
 > These notes distinguish editorial checks from Gemini’s proposed experiments.

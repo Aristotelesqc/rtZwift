@@ -1,6 +1,7 @@
 # Which rendering improvements can `rtZwift` sustain at 4K and 60 Hz?
 
-> **Provenance.** Gemini in Google AI Studio, 29 December 2026. Model version undisclosed.
+> **Provenance.** Gemini Helium in Google AI Studio, 29 December 2026. The project owner
+> supplied the model name. The research session did not disclose its exact version.
 > Gemini reported using Google Search and a Python interpreter.
 > [Companion research prompt](2026-12-28-rendering-research-backlog-prompt.md).
 >
