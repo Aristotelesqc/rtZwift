@@ -78,6 +78,10 @@ jobs:
         shell: pwsh
         run: python scripts/test_proxy_dll.py target/release/rtzwift.dll "$env:SystemRoot\System32\opengl32.dll" --expected-sha "$env:RTZ_GIT_SHA"
 
+      - name: Verify proxy test guard failures
+        shell: pwsh
+        run: python -B scripts/check_proxy_test_guards.py target/release/rtzwift.dll "$env:SystemRoot\System32\opengl32.dll"
+
       - name: Upload verified release DLL
         uses: actions/upload-artifact@v4
         with:

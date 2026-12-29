@@ -19,9 +19,15 @@ import tempfile
 import textwrap
 
 
+ASSERTIONS_REQUIRED = "Proxy DLL integration tests require Python assertions. Remove -O and unset PYTHONOPTIMIZE."
+
+
 def run_child(script: str, args: list[str], cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
+    # Guard before the child opens any DLLs. Some assertions also invoke WGL
+    # or Win32 operations, which Python would skip in optimized mode.
+    checked_script = f"if not __debug__:\n    raise SystemExit({ASSERTIONS_REQUIRED!r})\n" + script
     return subprocess.run(
-        [sys.executable, "-c", script, *args],
+        [sys.executable, "-c", checked_script, *args],
         cwd=str(cwd) if cwd else None,
         capture_output=True,
         text=True,
@@ -216,6 +222,10 @@ def make_case_dir(root: pathlib.Path, name: str, proxy_dll: pathlib.Path, cfg_by
 
 
 def main(argv: list[str]) -> int:
+    if not __debug__:
+        print(ASSERTIONS_REQUIRED, file=sys.stderr)
+        return 2
+
     parser = argparse.ArgumentParser(
         description="Run isolated Windows integration tests against the compiled release proxy DLL."
     )

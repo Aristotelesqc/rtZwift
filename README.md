@@ -15,8 +15,8 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 ```text
 ZwiftApp.exe
   └─► opengl32.dll (Rust cdylib proxy)
-        ├── Runtime x86_64 jump thunks (368 exports) ──► system opengl32.dll (GetSystemDirectoryW)
-        └── WGL / GL hooks (wglMakeCurrent, wglGetProcAddress, wglSwapBuffers)
+        ├── 364 runtime x86_64 jump thunks ──► system opengl32.dll (GetSystemDirectoryW)
+        └── 4 WGL hooks (wglDeleteContext, wglMakeCurrent, wglGetProcAddress, wglSwapBuffers)
               ├── Strict RAII GL state save/restore
               ├── Pre-HUD FBO + depth capture (MSAA resolve if needed)
               ├── Multi-pass GLSL pipeline (Normals -> GTAO -> SSGI -> À-Trous -> AgX)
@@ -24,6 +24,19 @@ ZwiftApp.exe
 ```
 
 See [ADR 0001](docs/adr/0001-export-forwarding.md) for the export forwarding, Win64 SEH, FFI, and module-lifetime architecture.
+
+## Build provenance
+
+Local builds embed the short Git revision. The `-dirty` suffix covers staged, unstaged, or untracked changes to `.cargo/config.toml`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `config.toml`, `exports/opengl32_exports.txt`, `rust-toolchain.toml`, and `src/`. A failed Git revision or status check produces `unknown`. CI supplies the exact revision it checks out through `RTZ_GIT_SHA`.
+
+Run these checks from the worktree before a local qualification build.
+
+```powershell
+git --no-optional-locks status --porcelain=v1 --untracked-files=all
+git rev-parse --short=12 HEAD
+```
+
+Require successful commands and empty status output. Keep the worktree unchanged through validation and pass the short revision to `scripts/test_proxy_dll.py` with `--expected-sha` to match the DLL's startup log to the checkout.
 
 ## Disclaimer
 

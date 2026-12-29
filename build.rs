@@ -7,6 +7,16 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const MANIFEST_PATH: &str = "exports/opengl32_exports.txt";
+const PROVENANCE_INPUTS: &[&str] = &[
+    ".cargo/config.toml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "config.toml",
+    MANIFEST_PATH,
+    "rust-toolchain.toml",
+    "src",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportKind {
@@ -233,49 +243,68 @@ fn git_stdout(args: &[&str]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn emit_git_sha() {
-    println!("cargo:rerun-if-env-changed=RTZ_GIT_SHA");
-    for path in ["src", "Cargo.toml", "config.toml", "build.rs"] {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head_path}");
-        if let Ok(head_contents) = fs::read_to_string(&head_path) {
-            if let Some(symref) = head_contents.trim().strip_prefix("ref:") {
-                let ref_name = symref.trim();
-                if let Some(ref_path) = git_stdout(&["rev-parse", "--git-path", ref_name]) {
-                    println!("cargo:rerun-if-changed={ref_path}");
-                }
-            }
+fn git_path(name: &str) -> Option<PathBuf> {
+    git_stdout(&["rev-parse", "--path-format=absolute", "--git-path", name]).map(PathBuf::from)
+}
+
+fn watch_git_metadata() {
+    for name in ["HEAD", "index", "packed-refs"] {
+        if let Some(path) = git_path(name).filter(|path| path.is_file()) {
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
+    let head_ref = git_stdout(&["symbolic-ref", "--quiet", "HEAD"]);
+    if let Some(ref_path) = head_ref.as_deref().and_then(git_path) {
+        // A packed branch ref has no loose file until its next update. Watching
+        // a missing file would force Cargo to rerun the build script every time.
+        if let Some(path) = ref_path.ancestors().find(|path| path.exists()) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
 
-    let sha = if let Some(explicit) = env::var("RTZ_GIT_SHA")
+fn local_git_sha() -> String {
+    let Some(git_sha) = git_stdout(&["rev-parse", "--short=12", "HEAD"]) else {
+        return "unknown".to_owned();
+    };
+    watch_git_metadata();
+
+    // A read-only status check keeps the watched index from invalidating itself.
+    let status = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+        ])
+        .args(PROVENANCE_INPUTS)
+        .output();
+    match status {
+        Ok(output) if output.status.success() && output.stdout.is_empty() => git_sha,
+        Ok(output) if output.status.success() => format!("{git_sha}-dirty"),
+        _ => {
+            println!("cargo:warning=Could not check Git status for proxy build inputs");
+            "unknown".to_owned()
+        }
+    }
+}
+
+fn emit_git_sha() {
+    println!("cargo:rerun-if-env-changed=RTZ_GIT_SHA");
+    for path in PROVENANCE_INPUTS {
+        println!("cargo:rerun-if-changed={path}");
+    }
+
+    let sha = env::var("RTZ_GIT_SHA")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-    {
-        explicit
-    } else if let Some(git_sha) = git_stdout(&["rev-parse", "--short=12", "HEAD"]) {
-        let is_dirty = Command::new("git")
-            .args(["status", "--porcelain"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .is_some_and(|out| !out.stdout.is_empty());
-        if is_dirty {
-            format!("{git_sha}-dirty")
-        } else {
-            git_sha
-        }
-    } else {
-        "unknown".to_owned()
-    };
+        .unwrap_or_else(local_git_sha);
     println!("cargo:rustc-env=RTZ_GIT_SHA={sha}");
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed={MANIFEST_PATH}");
     emit_git_sha();
 
     let raw = fs::read_to_string(MANIFEST_PATH)
