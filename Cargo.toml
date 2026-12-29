@@ -1,0 +1,33 @@
+[package]
+name = "rtzwift"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Standalone Rust opengl32.dll proxy and rendering pipeline for Zwift on Windows"
+build = "build.rs"
+
+[lib]
+name = "rtzwift"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+# Keep default unwinding so FFI hook boundaries can safely catch_unwind
+# instead of crashing the host process.
+panic = "unwind"
