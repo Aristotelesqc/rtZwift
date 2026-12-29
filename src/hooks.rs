@@ -323,6 +323,25 @@ mod platform {
     static SWAP_COUNTER: SwapCounter = SwapCounter::new();
     static SWAP_MULTIPLE_LOGGED: AtomicBool = AtomicBool::new(false);
 
+    thread_local! {
+        static IN_SWAP_LAYER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    struct SwapLayerGuard;
+
+    impl SwapLayerGuard {
+        fn enter() -> Self {
+            IN_SWAP_LAYER.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    impl Drop for SwapLayerGuard {
+        fn drop(&mut self) {
+            IN_SWAP_LAYER.with(|flag| flag.set(false));
+        }
+    }
+
     fn tracker() -> &'static Mutex<ContextTracker> {
         CONTEXT_TRACKER.get_or_init(|| Mutex::new(ContextTracker::new(MAX_TRACKED_CONTEXTS)))
     }
@@ -677,8 +696,13 @@ mod platform {
         let Some(real_ptr) = resolve_typed_for_call(IDX_WGL_SWAP_BUFFERS) else {
             return 0;
         };
-        prepare_present_sample(hdc);
         let real_fn: WglSwapBuffersFn = core::mem::transmute(real_ptr.as_ptr());
+        // Some drivers (e.g. Microsoft GDI Generic 1.1) implement
+        // wglSwapLayerBuffers by re-entering wglSwapBuffers; avoid double-counting.
+        if IN_SWAP_LAYER.with(core::cell::Cell::get) {
+            return real_fn(hdc);
+        }
+        prepare_present_sample(hdc);
         let result = real_fn(hdc);
         let _real_error = LastErrorGuard::capture();
 
@@ -705,7 +729,10 @@ mod platform {
             prepare_present_sample(hdc);
         }
         let real_fn: WglSwapLayerBuffersFn = core::mem::transmute(real_ptr.as_ptr());
-        let result = real_fn(hdc, fu_planes);
+        let result = {
+            let _nested = main_plane.then(SwapLayerGuard::enter);
+            real_fn(hdc, fu_planes)
+        };
         let _real_error = LastErrorGuard::capture();
 
         if main_plane {
