@@ -544,17 +544,17 @@ def main(argv: list[str]) -> int:
         sha_note = f", verified SHA={expected_sha}" if expected_sha else ""
         print(f"OK: WGL lifecycle + 23 GL 1.1 hooks + wglSwapLayer/MultipleBuffers{sha_note}")
 
-        # 5. Deterministic one-shot frame trace (trace_on_frame = 1)
-        trace_dir = make_case_dir(root, "trace_f1", proxy_dll, b"enabled = true\ntrace_on_frame = 1\n")
+        # 5. Deterministic one-shot frame trace (trace_on_frame = 2 captures swap 1 -> swap 2)
+        trace_dir = make_case_dir(root, "trace_f2", proxy_dll, b"enabled = true\ntrace_on_frame = 2\n")
         trace_proc = run_child(TRACE_FRAME_SCRIPT, [str(trace_dir / "opengl32.dll")], cwd=trace_dir)
         assert trace_proc.returncode == 0, (
-            f"trace_on_frame=1 test failed (rc={trace_proc.returncode}): {trace_proc.stderr}"
+            f"trace_on_frame=2 test failed (rc={trace_proc.returncode}): {trace_proc.stderr}"
         )
-        trace_path = trace_dir / "rtzwift-frame-trace-f1.txt"
+        trace_path = trace_dir / "rtzwift-frame-trace-f2.txt"
         trace_text = wait_and_read_log(trace_path)
-        assert trace_text is not None, "trace_on_frame=1 must produce rtzwift-frame-trace-f1.txt"
+        assert trace_text is not None, "trace_on_frame=2 must produce rtzwift-frame-trace-f2.txt"
         assert "# rtZwift frame trace" in trace_text, trace_text
-        check_sha("trace_f1", trace_text)
+        check_sha("trace_f2", trace_text)
         for marker in (
             "[initial_snapshot]",
             "[events]",
@@ -573,7 +573,7 @@ def main(argv: list[str]) -> int:
         if len(user) >= 4:
             assert user.lower() not in trace_text.lower(), f"trace leaked username: {trace_text}"
         assert "c:\\users\\" not in trace_text.lower(), f"trace leaked user path: {trace_text}"
-        print(f"OK: trace_on_frame=1 off-thread trace file + zero GL errors + PII scrub{sha_note}")
+        print(f"OK: trace_on_frame=2 off-thread trace file + zero GL errors + PII scrub{sha_note}")
 
     return 0
 

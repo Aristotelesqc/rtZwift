@@ -322,6 +322,7 @@ mod platform {
     static FRAME_TRACER: OnceLock<Mutex<FrameTracer>> = OnceLock::new();
     static SWAP_COUNTER: SwapCounter = SwapCounter::new();
     static SWAP_MULTIPLE_LOGGED: AtomicBool = AtomicBool::new(false);
+    static TRACE_ON_FRAME_DONE: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
         static IN_SWAP_LAYER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -400,7 +401,10 @@ mod platform {
             let Ok(mut objs) = table.proxy_objects.lock() else {
                 return;
             };
-            let mut backend = RealGlBackend { objects: &mut objs };
+            let mut backend = RealGlBackend {
+                objects: &mut objs,
+                conditional_render_active: &table.conditional_render_active,
+            };
             if let Ok(mut guard) = tracer().lock() {
                 if guard.is_capturing() {
                     f(&mut guard, &mut backend);
@@ -424,23 +428,16 @@ mod platform {
         run_active_trace_with_gl(|t, b| t.on_bind_framebuffer(target, fbo, b));
     }
 
+    pub fn trace_clear_buffer(buffer: u32, drawbuffer: i32) {
+        run_active_trace_with_gl(|t, b| t.on_clear_buffer(buffer, drawbuffer, b));
+    }
+
     pub fn trace_blit(src: [i32; 4], dst: [i32; 4], mask: u32, filter: u32) {
         run_active_trace_with_gl(|t, b| t.on_blit(src, dst, mask, filter, b));
     }
 
     pub fn trace_draw(kind: EventKind) {
         run_active_trace_with_gl(|t, b| t.on_draw(kind, b));
-    }
-
-    pub fn set_conditional_render_active(active: bool) {
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            if let Ok(mut guard) = tracer().lock() {
-                guard.set_conditional_render_active(active);
-            }
-        }));
-        if res.is_err() {
-            disable_after_panic();
-        }
     }
 
     unsafe fn gl_string(gl_get_string: GlGetStringFn, name: u32) -> String {
@@ -507,7 +504,10 @@ mod platform {
             let Ok(mut objs) = table.proxy_objects.lock() else {
                 return;
             };
-            let mut backend = RealGlBackend { objects: &mut objs };
+            let mut backend = RealGlBackend {
+                objects: &mut objs,
+                conditional_render_active: &table.conditional_render_active,
+            };
             if let Ok(mut t) = tracer().lock() {
                 t.prepare_present_sample(
                     PresentScope {
@@ -554,7 +554,17 @@ mod platform {
                 }
 
                 // One-shot frame tracer trigger & finalization.
-                if current_hglrc != 0 && !crate::tracer::is_tracing_disabled_by_panic() {
+                // Skip ALL Win32 window, GL, and mutex work while Idle with no active trigger.
+                let hotkey_vk = loaded.config.trace_hotkey_vk();
+                let needs_frame_trigger = loaded.config.trace_on_frame >= 1
+                    && !TRACE_ON_FRAME_DONE.load(Ordering::Relaxed);
+                let tracer_needed =
+                    hot_hook_mask() != 0 || hotkey_vk.is_some() || needs_frame_trigger;
+
+                if tracer_needed
+                    && current_hglrc != 0
+                    && !crate::tracer::is_tracing_disabled_by_panic()
+                {
                     let hwnd: HWND = WindowFromDC(hdc);
                     let mut rect = RECT {
                         left: 0,
@@ -568,15 +578,16 @@ mod platform {
                         (0, 0)
                     };
                     let is_foreground = !hwnd.is_null() && GetForegroundWindow() == hwnd;
-                    let hotkey_down = loaded
-                        .config
-                        .trace_hotkey_vk()
+                    let hotkey_down = hotkey_vk
                         .is_some_and(|vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0);
 
                     let maybe_completed = (|| {
                         let (_, table) = gl_dispatch::current_table(|| current_hglrc)?;
                         let mut objs = table.proxy_objects.lock().ok()?;
-                        let mut backend = RealGlBackend { objects: &mut objs };
+                        let mut backend = RealGlBackend {
+                            objects: &mut objs,
+                            conditional_render_active: &table.conditional_render_active,
+                        };
                         let mut t = tracer().lock().ok()?;
                         let coverage = if t.is_capturing() {
                             CoverageReport {
@@ -605,6 +616,12 @@ mod platform {
                             coverage,
                         );
                         set_tracing_mask(t.is_capturing());
+                        if loaded.config.trace_on_frame >= 1
+                            && t.is_trace_on_frame_fired()
+                            && !t.is_capturing()
+                        {
+                            TRACE_ON_FRAME_DONE.store(true, Ordering::Relaxed);
+                        }
                         done
                     })();
 
@@ -825,6 +842,13 @@ mod platform {
                 |id| {
                     if let Ok(mut guard) = tracker().lock() {
                         guard.evict(id);
+                    }
+                    if let Some(m) = FRAME_TRACER.get() {
+                        if let Ok(mut t) = m.lock() {
+                            if t.on_context_deleted(id) {
+                                set_tracing_mask(false);
+                            }
+                        }
                     }
                 },
             );

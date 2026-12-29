@@ -163,6 +163,7 @@ pub enum InternalProcId {
     BindFramebuffer,
     BindRenderbuffer,
     BlitFramebuffer,
+    CheckFramebufferStatus,
     ClampColor,
     DeleteFramebuffers,
     DeleteQueries,
@@ -184,13 +185,14 @@ pub enum InternalProcId {
     QueryCounter,
 }
 
-pub const INTERNAL_PROC_COUNT: usize = 23;
+pub const INTERNAL_PROC_COUNT: usize = 24;
 
 const INTERNAL_PROC_NAMES: [&str; INTERNAL_PROC_COUNT] = [
     "glBindBuffer",
     "glBindFramebuffer",
     "glBindRenderbuffer",
     "glBlitFramebuffer",
+    "glCheckFramebufferStatus",
     "glClampColor",
     "glDeleteFramebuffers",
     "glDeleteQueries",
@@ -216,6 +218,8 @@ const INTERNAL_PROC_NAMES: [&str; INTERNAL_PROC_COUNT] = [
 pub struct ModernGlTable {
     pub slots: [AtomicUsize; MODERN_PROC_COUNT],
     pub internal: [AtomicUsize; INTERNAL_PROC_COUNT],
+    /// Lock-free per-context conditional-render state (updated without locking `FRAME_TRACER`).
+    pub conditional_render_active: AtomicBool,
     sentinel_logged: [AtomicBool; MODERN_PROC_COUNT],
     #[cfg(windows)]
     pub proxy_objects: Mutex<crate::tracer::real_gl::ProxyGlObjects>,
@@ -226,6 +230,7 @@ impl Default for ModernGlTable {
         Self {
             slots: [const { AtomicUsize::new(0) }; MODERN_PROC_COUNT],
             internal: [const { AtomicUsize::new(0) }; INTERNAL_PROC_COUNT],
+            conditional_render_active: AtomicBool::new(false),
             sentinel_logged: [const { AtomicBool::new(false) }; MODERN_PROC_COUNT],
             #[cfg(windows)]
             proxy_objects: Mutex::new(crate::tracer::real_gl::ProxyGlObjects::default()),
@@ -407,6 +412,20 @@ pub fn set_tls_current_hglrc(hglrc: usize) {
     });
 }
 
+/// Checks only the lock-free TLS dispatch cache against the global generation.
+/// Never calls `wglGetCurrentContext()` or acquires a mutex.
+#[inline]
+pub fn current_table_tls_hit() -> Option<(usize, Arc<ModernGlTable>)> {
+    let gen = registry().generation();
+    TLS_CACHE.with(|cell| {
+        let cache = cell.try_borrow().ok()?;
+        if cache.hglrc != 0 && cache.generation == gen {
+            return cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)));
+        }
+        None
+    })
+}
+
 /// Returns the cached `Arc<ModernGlTable>` for the current thread's `HGLRC`,
 /// cloning the `Arc` only when context or registry generation changes.
 ///
@@ -415,16 +434,8 @@ pub fn set_tls_current_hglrc(hglrc: usize) {
 pub fn current_table<F: FnOnce() -> usize>(
     hglrc_fallback: F,
 ) -> Option<(usize, Arc<ModernGlTable>)> {
-    let gen = registry().generation();
-    let cached = TLS_CACHE.with(|cell| {
-        let cache = cell.try_borrow().ok()?;
-        if cache.hglrc != 0 && cache.generation == gen {
-            return cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)));
-        }
-        None
-    });
-    if cached.is_some() {
-        return cached;
+    if let Some(hit) = current_table_tls_hit() {
+        return Some(hit);
     }
     let hglrc = hglrc_fallback();
     if hglrc == 0 {
@@ -490,13 +501,11 @@ mod platform {
         }
     }
 
-    fn resolve_modern_slot(id: ModernProcId) -> Option<NonNull<c_void>> {
+    fn resolve_modern_slot_cold(id: ModernProcId) -> Option<NonNull<c_void>> {
         let (_, table) = current_table(real_current_hglrc)?;
         if let Some(ptr) = table.load_modern(id) {
             return Some(ptr);
         }
-        // Cache miss for the active HGLRC: lazily resolve via real wglGetProcAddress.
-        let _err = LastErrorGuard::capture();
         let name = id.name();
         let mut buf = [0u8; 64];
         if name.len() >= buf.len() {
@@ -517,6 +526,46 @@ mod platform {
         }
         table.store_modern(id, raw);
         NonNull::new(raw as *mut c_void)
+    }
+
+    #[inline]
+    fn resolve_modern_slot(id: ModernProcId) -> Option<NonNull<c_void>> {
+        // Warm TLS hit: lock-free and guard-free (no LastErrorGuard, no wglGetCurrentContext).
+        if let Some((_, table)) = current_table_tls_hit() {
+            if let Some(ptr) = table.load_modern(id) {
+                return Some(ptr);
+            }
+        }
+        // Cold TLS or slot miss: preserve GetLastError and contain panics.
+        let _err = LastErrorGuard::capture();
+        match catch_unwind(AssertUnwindSafe(|| resolve_modern_slot_cold(id))) {
+            Ok(opt) => opt,
+            Err(_) => {
+                hooks::disable_after_panic();
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn set_current_conditional_render(active: bool) {
+        if let Some((_, table)) = current_table_tls_hit() {
+            table
+                .conditional_render_active
+                .store(active, Ordering::Release);
+            return;
+        }
+        let _err = LastErrorGuard::capture();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if let Some((_, table)) = current_table(real_current_hglrc) {
+                table
+                    .conditional_render_active
+                    .store(active, Ordering::Release);
+            }
+        }));
+        if res.is_err() {
+            hooks::disable_after_panic();
+        }
     }
 
     /// Lazily resolves an internal modern GL probe for the active context.
@@ -698,7 +747,7 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::ClearBufferfv) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_event(EventKind::ClearBuffer { buffer, drawbuffer }));
+        with_active_tracer(|| hooks::trace_clear_buffer(buffer, drawbuffer));
         let f: unsafe extern "system" fn(u32, i32, *const f32) = core::mem::transmute(p.as_ptr());
         f(buffer, drawbuffer, value);
     }
@@ -707,7 +756,7 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::ClearBufferiv) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_event(EventKind::ClearBuffer { buffer, drawbuffer }));
+        with_active_tracer(|| hooks::trace_clear_buffer(buffer, drawbuffer));
         let f: unsafe extern "system" fn(u32, i32, *const i32) = core::mem::transmute(p.as_ptr());
         f(buffer, drawbuffer, value);
     }
@@ -720,7 +769,7 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::ClearBufferuiv) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_event(EventKind::ClearBuffer { buffer, drawbuffer }));
+        with_active_tracer(|| hooks::trace_clear_buffer(buffer, drawbuffer));
         let f: unsafe extern "system" fn(u32, i32, *const u32) = core::mem::transmute(p.as_ptr());
         f(buffer, drawbuffer, value);
     }
@@ -734,7 +783,7 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::ClearBufferfi) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_event(EventKind::ClearBuffer { buffer, drawbuffer }));
+        with_active_tracer(|| hooks::trace_clear_buffer(buffer, drawbuffer));
         let f: unsafe extern "system" fn(u32, i32, f32, i32) = core::mem::transmute(p.as_ptr());
         f(buffer, drawbuffer, depth, stencil);
     }
@@ -1022,7 +1071,8 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::BeginConditionalRender) else {
             return;
         };
-        hooks::set_conditional_render_active(true);
+        set_current_conditional_render(true);
+        with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: true }));
         let f: unsafe extern "system" fn(u32, u32) = core::mem::transmute(p.as_ptr());
         f(id, mode);
     }
@@ -1031,7 +1081,8 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::EndConditionalRender) else {
             return;
         };
-        hooks::set_conditional_render_active(false);
+        set_current_conditional_render(false);
+        with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: false }));
         let f: unsafe extern "system" fn() = core::mem::transmute(p.as_ptr());
         f();
     }
@@ -1040,7 +1091,8 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::BeginConditionalRenderNv) else {
             return;
         };
-        hooks::set_conditional_render_active(true);
+        set_current_conditional_render(true);
+        with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: true }));
         let f: unsafe extern "system" fn(u32, u32) = core::mem::transmute(p.as_ptr());
         f(id, mode);
     }
@@ -1049,7 +1101,8 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::EndConditionalRenderNv) else {
             return;
         };
-        hooks::set_conditional_render_active(false);
+        set_current_conditional_render(false);
+        with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: false }));
         let f: unsafe extern "system" fn() = core::mem::transmute(p.as_ptr());
         f();
     }

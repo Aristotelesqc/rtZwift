@@ -29,6 +29,7 @@ swap_log_interval = 600
 trace_hotkey = ""
 
 # Optional deterministic one-shot frame trace trigger for automated tests.
-# 0 = off (default). N >= 1 captures successful presenting frame N once.
+# 0 = off (default). N = 1 captures the swap-1 boundary snapshot once;
+# N >= 2 arms at swap N - 1 to capture frame N's draw calls through swap N.
 # Invalid values fail closed to 0 (off).
 trace_on_frame = 0

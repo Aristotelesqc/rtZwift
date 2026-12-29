@@ -91,9 +91,13 @@ pub struct Config {
     /// Optional hotkey name for one-shot frame tracing (default `""` = disabled;
     /// Zwift binds `F9` to video capture and `F10` to screenshot).
     pub trace_hotkey: String,
-    /// Optional deterministic frame trace trigger (`0` = off; `N >= 1` = capture
-    /// successful presenting frame `N`).
+    /// Optional deterministic frame trace trigger (`0` = off; `N = 1` captures
+    /// the swap-1 boundary snapshot; `N >= 2` arms at swap `N - 1` to capture
+    /// frame `N` through swap `N`).
     pub trace_on_frame: u64,
+    /// Pre-parsed Windows virtual-key code cached from `trace_hotkey`.
+    #[serde(skip)]
+    pub(crate) trace_hotkey_vk_cached: Option<u16>,
 }
 
 impl Default for Config {
@@ -104,15 +108,17 @@ impl Default for Config {
             swap_log_interval: 600,
             trace_hotkey: String::new(),
             trace_on_frame: 0,
+            trace_hotkey_vk_cached: None,
         }
     }
 }
 
 impl Config {
-    /// Returns the validated Windows virtual-key code for `trace_hotkey`, or
-    /// `None` if disabled or invalid.
+    /// Returns the validated Windows virtual-key code cached from
+    /// `trace_hotkey`, or `None` if disabled or invalid (O(1), no allocation).
+    #[inline]
     pub fn trace_hotkey_vk(&self) -> Option<u16> {
-        parse_trace_hotkey(&self.trace_hotkey).ok().flatten()
+        self.trace_hotkey_vk_cached
     }
 }
 
@@ -166,8 +172,14 @@ pub fn parse_config_str(toml_str: &str) -> LoadedConfig {
     if let Some(value) = table.get("trace_hotkey") {
         match value.as_str() {
             Some(raw_key) => match parse_trace_hotkey(raw_key) {
-                Ok(Some(_)) => config.trace_hotkey = raw_key.trim().to_owned(),
-                Ok(None) => config.trace_hotkey.clear(),
+                Ok(Some(vk)) => {
+                    config.trace_hotkey = raw_key.trim().to_owned();
+                    config.trace_hotkey_vk_cached = Some(vk);
+                }
+                Ok(None) => {
+                    config.trace_hotkey.clear();
+                    config.trace_hotkey_vk_cached = None;
+                }
                 Err(InvalidHotkey) => problems.push("trace_hotkey is invalid; hotkey disabled"),
             },
             None => problems.push("trace_hotkey is invalid; hotkey disabled"),
