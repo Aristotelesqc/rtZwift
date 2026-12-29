@@ -12,6 +12,7 @@ The project owner supplied the model names. Each report uses the English prompt 
 | --- | --- | --- | --- |
 | Gemini Helium | Google AI Studio | [Edited report](2026-12-29-rendering-research-backlog-ai-studio.md) | [Review notes](2026-12-29-rendering-research-backlog-ai-studio-notes.md) |
 | Claude Opus 5.6 | Anthropic research agent | [Edited report](2026-12-29-rendering-research-backlog-claude-opus-5-6.md) | [Review notes](2026-12-29-rendering-research-backlog-claude-opus-5-6-notes.md) |
+| GPT-6.3 Astra | Codex | [Edited report](2026-12-29-rendering-research-backlog-gpt-6-3-astra.md) | [Review notes](2026-12-29-rendering-research-backlog-gpt-6-3-astra-notes.md) |
 | Gemini Neon | Deep Research in the Gemini app | Awaiting report | Pending |
 
 ## Research prompt
