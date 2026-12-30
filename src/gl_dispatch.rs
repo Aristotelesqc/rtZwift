@@ -26,6 +26,13 @@ pub fn is_wgl_sentinel(addr: usize) -> bool {
     addr <= 3 || addr == usize::MAX
 }
 
+/// Records whether the call supplied text using only argument metadata.
+/// The original pointer is forwarded to the driver without being dereferenced here.
+#[cfg(any(windows, test))]
+pub(crate) fn debug_label_supplied(len: i32, ptr: *const u8) -> bool {
+    len != 0 && !ptr.is_null()
+}
+
 /// All modern OpenGL and WGL ARB entrypoints wrapped by ADR 0002 §3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -1426,41 +1433,11 @@ mod platform {
         f(mode, ty, indirect);
     }
 
-    /// Reads a bounded UTF-8 debug/object label pointer while tracing.
-    ///
-    /// # Safety
-    /// When non-null, `ptr` must be readable for up to `min(len, 128)` bytes
-    /// when `len >= 0`, or up to the first NUL byte or 128 bytes when `len < 0`.
-    unsafe fn read_gl_label(len: i32, ptr: *const u8) -> Option<String> {
-        const MAX_LABEL_LEN: usize = crate::tracer::MAX_DEBUG_STRING_LEN;
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = if len < 0 {
-            let mut n = 0usize;
-            while n < MAX_LABEL_LEN && *ptr.add(n) != 0 {
-                n += 1;
-            }
-            core::slice::from_raw_parts(ptr, n)
-        } else {
-            let raw = core::slice::from_raw_parts(ptr, (len as usize).min(MAX_LABEL_LEN));
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            &raw[..end]
-        };
-        if bytes.is_empty() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(bytes).into_owned())
-    }
-
     unsafe extern "system" fn wrap_push_debug_group(src: u32, id: u32, len: i32, msg: *const u8) {
         let Some(p) = resolve_modern_slot(ModernProcId::PushDebugGroup) else {
             return;
         };
-        with_active_tracer(|| {
-            let label = unsafe { read_gl_label(len, msg) };
-            hooks::trace_debug_group(true, label.as_deref());
-        });
+        with_active_tracer(|| hooks::trace_debug_group(true, debug_label_supplied(len, msg)));
         let f: unsafe extern "system" fn(u32, u32, i32, *const u8) =
             core::mem::transmute(p.as_ptr());
         f(src, id, len, msg);
@@ -1470,7 +1447,7 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::PopDebugGroup) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_debug_group(false, None));
+        with_active_tracer(|| hooks::trace_debug_group(false, false));
         let f: unsafe extern "system" fn() = core::mem::transmute(p.as_ptr());
         f();
     }
@@ -1480,8 +1457,7 @@ mod platform {
             return;
         };
         with_active_tracer(|| {
-            let text = unsafe { read_gl_label(len, label) };
-            hooks::trace_object_label(ident, name, text.as_deref());
+            hooks::trace_object_label(ident, name, debug_label_supplied(len, label));
         });
         let f: unsafe extern "system" fn(u32, u32, i32, *const u8) =
             core::mem::transmute(p.as_ptr());

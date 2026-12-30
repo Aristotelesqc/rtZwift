@@ -472,12 +472,12 @@ mod platform {
         run_active_trace_with_gl(|t, b| t.on_draw(kind, b));
     }
 
-    pub fn trace_debug_group(push: bool, text: Option<&str>) {
-        run_active_trace(|t| t.record_debug_group(push, text));
+    pub fn trace_debug_group(push: bool, has_label: bool) {
+        run_active_trace(|t| t.record_debug_group(push, has_label));
     }
 
-    pub fn trace_object_label(identifier: u32, name: u32, text: Option<&str>) {
-        run_active_trace(|t| t.record_object_label(identifier, name, text));
+    pub fn trace_object_label(identifier: u32, name: u32, has_label: bool) {
+        run_active_trace(|t| t.record_object_label(identifier, name, has_label));
     }
 
     unsafe fn gl_string(gl_get_string: GlGetStringFn, name: u32) -> String {

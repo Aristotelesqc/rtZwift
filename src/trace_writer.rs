@@ -18,7 +18,7 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use crate::logging::{log_candidates, scrub_pii, ScrubContext};
-use crate::tracer::{CompletedTrace, EventKind};
+use crate::tracer::CompletedTrace;
 
 const TRACE_CHANNEL_CAPACITY: usize = 8;
 
@@ -166,44 +166,11 @@ pub fn format_trace(trace: &CompletedTrace, scrub: &ScrubContext) -> String {
 
     let _ = writeln!(out, "\n[events] count={}", trace.events.len());
     for ev in &trace.events {
-        match &ev.kind {
-            EventKind::DebugGroup {
-                push,
-                text_idx: Some(idx),
-            } => {
-                let text = trace
-                    .debug_strings
-                    .get(*idx as usize)
-                    .map_or("", String::as_str);
-                let _ = writeln!(
-                    out,
-                    "seq={} count={} DebugGroup {{ push: {}, text_idx: Some({}), text: {:?} }}",
-                    ev.seq, ev.repeat_count, push, idx, text
-                );
-            }
-            EventKind::ObjectLabel {
-                identifier,
-                name,
-                text_idx: Some(idx),
-            } => {
-                let text = trace
-                    .debug_strings
-                    .get(*idx as usize)
-                    .map_or("", String::as_str);
-                let _ = writeln!(
-                    out,
-                    "seq={} count={} ObjectLabel {{ identifier: {}, name: {}, text_idx: Some({}), text: {:?} }}",
-                    ev.seq, ev.repeat_count, identifier, name, idx, text
-                );
-            }
-            _ => {
-                let _ = writeln!(
-                    out,
-                    "seq={} count={} {:?}",
-                    ev.seq, ev.repeat_count, ev.kind
-                );
-            }
-        }
+        let _ = writeln!(
+            out,
+            "seq={} count={} {:?}",
+            ev.seq, ev.repeat_count, ev.kind
+        );
     }
 
     let _ = writeln!(
@@ -498,13 +465,12 @@ mod tests {
                     repeat_count: 1,
                     kind: EventKind::DebugGroup {
                         push: true,
-                        text_idx: Some(0),
+                        label_id: Some(2),
                     },
                 },
             ],
             samples: Vec::new(),
             skipped_samples: 2,
-            debug_strings: vec![r"Pass C:\Users\AliceRider\secret".to_owned()],
             programs: vec![crate::tracer::ProgramInfo {
                 program: 42,
                 uniform_count: 2,
@@ -541,7 +507,7 @@ mod tests {
         assert!(text.contains("completed_samples=3 missed_samples=1"));
         assert!(text.contains("scope=capture_frame_includes_readbacks"));
         assert!(text.contains("[target_samples] count=0 skipped=2"));
-        assert!(text.contains("DebugGroup { push: true, text_idx: Some(0), text: \"Pass "));
+        assert!(text.contains("DebugGroup { push: true, label_id: Some(2) }"));
         assert!(text.contains("uniform_block_count=1 uniform_blocks=[\"SceneUniforms\"]"));
         assert!(text.contains(
             "[deferred_timing] frame=7 last_duration_ns=Some(432100) status=ready scope=capture_frame_includes_readbacks"

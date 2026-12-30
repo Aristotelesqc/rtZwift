@@ -31,8 +31,7 @@ pub const TIMESTAMP_RING_DEPTH: usize = 4;
 pub const MAX_PENDING_TIMESTAMP_AGE: u32 = 64;
 pub const MAX_SAMPLES_PER_TRACE: usize = 16;
 pub const MAX_PROGRAMS_PER_TRACE: usize = 16;
-pub const MAX_DEBUG_STRINGS: usize = 256;
-pub const MAX_DEBUG_STRING_LEN: usize = 128;
+const MAX_UNIFORM_BLOCK_NAME_LEN: usize = 128;
 pub const MAX_UNIFORM_BLOCKS_PER_PROGRAM: i32 = 32;
 
 /// Global count of unresolved deferred `GL_TIMESTAMP` pairs across all contexts.
@@ -561,12 +560,12 @@ pub enum EventKind {
     PopAttrib,
     DebugGroup {
         push: bool,
-        text_idx: Option<u16>,
+        label_id: Option<u64>,
     },
     ObjectLabel {
         identifier: u32,
         name: u32,
-        text_idx: Option<u16>,
+        label_id: Option<u64>,
     },
     DrawArrays {
         mode: u32,
@@ -634,7 +633,6 @@ pub struct CompletedTrace {
     pub events: Vec<TraceEvent>,
     pub samples: Vec<TargetSample>,
     pub skipped_samples: u32,
-    pub debug_strings: Vec<String>,
     pub programs: Vec<ProgramInfo>,
     pub timing: TimestampSummary,
     pub coverage: CoverageReport,
@@ -1021,7 +1019,6 @@ pub struct FrameTracer {
     initial_snapshot: Option<GlStateSnapshot>,
     samples: Vec<TargetSample>,
     skipped_samples: u32,
-    debug_strings: Vec<String>,
     sampled_fbos: HashSet<u32>,
     written_fbos: HashSet<u32>,
     programs: Vec<ProgramInfo>,
@@ -1069,7 +1066,6 @@ impl FrameTracer {
             initial_snapshot: None,
             samples: Vec::new(),
             skipped_samples: 0,
-            debug_strings: Vec::new(),
             sampled_fbos: HashSet::new(),
             written_fbos: HashSet::new(),
             programs: Vec::new(),
@@ -1161,7 +1157,6 @@ impl FrameTracer {
         self.events.clear();
         self.samples.clear();
         self.skipped_samples = 0;
-        self.debug_strings.clear();
         self.sampled_fbos.clear();
         self.written_fbos.clear();
         self.programs.clear();
@@ -1201,14 +1196,39 @@ impl FrameTracer {
                 return;
             }
         }
-        if self.fbo_has_draws {
-            self.sample_target(SampleReason::BeforePresent, backend);
-            self.fbo_has_draws = false;
-        }
-        if self.written_fbos.remove(&0) {
-            self.sample_target_fbo(Some(0), SampleReason::BeforePresent, backend);
-        }
+        self.sample_before_present(backend);
         backend.end_timestamp_span();
+    }
+
+    fn sample_before_present<B: GlProbeBackend>(&mut self, backend: &mut B) {
+        let default_pending = self.written_fbos.remove(&0);
+        let draw_pending = std::mem::take(&mut self.fbo_has_draws);
+        if !default_pending && !draw_pending {
+            return;
+        }
+        if backend.is_compiling_display_list() {
+            let skipped = u32::from(default_pending)
+                + u32::from(draw_pending && (!default_pending || self.current_draw_fbo != 0));
+            self.skipped_samples = self.skipped_samples.saturating_add(skipped);
+            return;
+        }
+        let snap = backend.snapshot_state();
+        if draw_pending {
+            self.current_draw_fbo = snap.draw_fbo;
+        }
+        // The pending named blit writes the image that will be presented.
+        // Give it the reserved slot before sampling a distinct draw target.
+        if default_pending {
+            self.sample_target_with_snapshot(0, SampleReason::BeforePresent, &snap, backend);
+        }
+        if draw_pending && (!default_pending || snap.draw_fbo != 0) {
+            self.sample_target_with_snapshot(
+                snap.draw_fbo,
+                SampleReason::BeforePresent,
+                &snap,
+                backend,
+            );
+        }
     }
 
     /// Evaluates rising-edge foreground hotkey and `trace_on_frame` trigger on
@@ -1295,13 +1315,7 @@ impl FrameTracer {
 
         match self.state {
             TracerState::Capturing => {
-                if self.fbo_has_draws {
-                    self.sample_target(SampleReason::BeforePresent, backend);
-                    self.fbo_has_draws = false;
-                }
-                if self.written_fbos.remove(&0) {
-                    self.sample_target_fbo(Some(0), SampleReason::BeforePresent, backend);
-                }
+                self.sample_before_present(backend);
                 backend.end_timestamp_span();
                 let resolved = backend.poll_pending_timestamps(false);
                 let timing = backend.timestamp_summary();
@@ -1341,7 +1355,6 @@ impl FrameTracer {
         self.dropped_seq_last = 0;
         self.samples.clear();
         self.skipped_samples = 0;
-        self.debug_strings.clear();
         self.sampled_fbos.clear();
         self.written_fbos.clear();
         self.programs.clear();
@@ -1394,7 +1407,6 @@ impl FrameTracer {
             events: std::mem::take(&mut self.events),
             samples: std::mem::take(&mut self.samples),
             skipped_samples: self.skipped_samples,
-            debug_strings: std::mem::take(&mut self.debug_strings),
             programs: std::mem::take(&mut self.programs),
             timing,
             coverage,
@@ -1504,38 +1516,18 @@ impl FrameTracer {
         });
     }
 
-    fn intern_debug_string(&mut self, text: Option<&str>) -> Option<u16> {
-        let raw = text?;
-        if raw.is_empty() || self.debug_strings.len() >= MAX_DEBUG_STRINGS {
-            return None;
-        }
-        let sanitized = sanitize_bounded_string(raw, MAX_DEBUG_STRING_LEN);
-        let trimmed = sanitized.trim_end();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let idx = self.debug_strings.len();
-        self.debug_strings.push(trimmed.to_owned());
-        u16::try_from(idx).ok()
+    pub fn record_debug_group(&mut self, push: bool, has_label: bool) {
+        // The event sequence identifies a label occurrence only within this trace.
+        let label_id = (push && has_label).then_some(self.seq + 1);
+        self.record_event(EventKind::DebugGroup { push, label_id });
     }
 
-    pub fn record_debug_group(&mut self, push: bool, text: Option<&str>) {
-        if self.state != TracerState::Capturing {
-            return;
-        }
-        let text_idx = self.intern_debug_string(text);
-        self.record_event(EventKind::DebugGroup { push, text_idx });
-    }
-
-    pub fn record_object_label(&mut self, identifier: u32, name: u32, text: Option<&str>) {
-        if self.state != TracerState::Capturing {
-            return;
-        }
-        let text_idx = self.intern_debug_string(text);
+    pub fn record_object_label(&mut self, identifier: u32, name: u32, has_label: bool) {
+        let label_id = has_label.then_some(self.seq + 1);
         self.record_event(EventKind::ObjectLabel {
             identifier,
             name,
-            text_idx,
+            label_id,
         });
     }
 
@@ -1717,15 +1709,6 @@ impl FrameTracer {
     /// Samples empirical color & depth statistics on the active draw FBO before
     /// the host switches away from it, clears it, blits from it, or presents.
     pub fn sample_target<B: GlProbeBackend>(&mut self, reason: SampleReason, backend: &mut B) {
-        self.sample_target_fbo(None, reason, backend);
-    }
-
-    pub fn sample_target_fbo<B: GlProbeBackend>(
-        &mut self,
-        fbo_override: Option<u32>,
-        reason: SampleReason,
-        backend: &mut B,
-    ) {
         let limit = if reason == SampleReason::BeforePresent {
             MAX_SAMPLES_PER_TRACE
         } else {
@@ -1736,13 +1719,21 @@ impl FrameTracer {
             return;
         }
         let snap = backend.snapshot_state();
-        let fbo = match fbo_override {
-            Some(target) => target,
-            None => {
-                self.current_draw_fbo = snap.draw_fbo;
-                snap.draw_fbo
-            }
-        };
+        self.current_draw_fbo = snap.draw_fbo;
+        self.sample_target_with_snapshot(snap.draw_fbo, reason, &snap, backend);
+    }
+
+    fn sample_target_with_snapshot<B: GlProbeBackend>(
+        &mut self,
+        fbo: u32,
+        reason: SampleReason,
+        snap: &GlStateSnapshot,
+        backend: &mut B,
+    ) {
+        if self.samples.len() >= MAX_SAMPLES_PER_TRACE {
+            self.skipped_samples = self.skipped_samples.saturating_add(1);
+            return;
+        }
         if !self.sampled_fbos.insert(fbo) && reason != SampleReason::BeforePresent {
             return;
         }
@@ -3189,7 +3180,8 @@ pub mod real_gl {
                                     slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
                                 if nul_end > 0 {
                                     let raw = String::from_utf8_lossy(&slice[..nul_end]);
-                                    let clean = sanitize_bounded_string(&raw, MAX_DEBUG_STRING_LEN);
+                                    let clean =
+                                        sanitize_bounded_string(&raw, MAX_UNIFORM_BLOCK_NAME_LEN);
                                     let trimmed = clean.trim_end();
                                     if !trimmed.is_empty() {
                                         uniform_blocks.push(trimmed.to_owned());
@@ -3399,6 +3391,12 @@ mod tests {
         }
         fn query_sample_buffers(&mut self, _fbo: u32) -> (i32, i32) {
             (self.sample_buffers, self.samples)
+        }
+        fn save_and_bind_read_fbo(&mut self, fbo: u32) -> Option<u32> {
+            Some(std::mem::replace(&mut self.snapshot.read_fbo, fbo))
+        }
+        fn restore_read_fbo(&mut self, prev: u32) {
+            self.snapshot.read_fbo = prev;
         }
         fn is_read_framebuffer_complete(&mut self, _fbo: u32) -> bool {
             self.fbo_complete
@@ -4305,6 +4303,82 @@ mod tests {
     }
 
     #[test]
+    fn named_blit_to_default_gets_reserved_slot_before_a_later_offscreen_draw() {
+        let scope = PresentScope { hglrc: 1, hwnd: 2 };
+        let draw = EventKind::DrawArrays {
+            mode: 4,
+            first: 0,
+            count: 0,
+        };
+
+        for prepare_before_swap in [false, true] {
+            for (clear_count, final_draw_fbo, expected_fbos, expected_skips) in [
+                (MAX_SAMPLES_PER_TRACE - 1, 7, &[0][..], 2),
+                (0, 7, &[0, 7][..], 0),
+                (0, 0, &[0][..], 0),
+            ] {
+                let mut tracer = FrameTracer::default();
+                let mut backend = MockGlBackend::default();
+                backend.snapshot.read_fbo = 9;
+                tracer.begin_capture(2, &mut backend);
+                tracer.on_draw(draw, &mut backend);
+                for _ in 0..clear_count {
+                    tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+                    tracer.on_draw(draw, &mut backend);
+                }
+                tracer.on_blit(
+                    Some((7, 0)),
+                    [0, 0, 16, 16],
+                    [0, 0, 16, 16],
+                    GL_COLOR_BUFFER_BIT,
+                    GL_NEAREST,
+                    &mut backend,
+                );
+                tracer.on_draw(draw, &mut backend);
+                // The last case also checks the driver reporting FBO 0 despite stale shadow state.
+                backend.snapshot.draw_fbo = final_draw_fbo;
+
+                if prepare_before_swap {
+                    tracer.prepare_present_sample(scope, &mut backend);
+                    assert_eq!(
+                        tracer.samples.last().unwrap().reason,
+                        SampleReason::BeforePresent
+                    );
+                }
+                let (done, _) = tracer.on_present_swap(
+                    scope,
+                    true,
+                    1920,
+                    1080,
+                    false,
+                    true,
+                    0,
+                    &mut backend,
+                    CoverageReport::default(),
+                );
+                let done = done.expect("completed trace");
+                let final_fbos = done
+                    .samples
+                    .iter()
+                    .filter(|sample| sample.reason == SampleReason::BeforePresent)
+                    .map(|sample| {
+                        assert!(sample.color_stats.is_some());
+                        assert!(sample.depth_stats.is_some());
+                        sample.fbo
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    final_fbos, expected_fbos,
+                    "pre-swap preparation: {prepare_before_swap}"
+                );
+                assert_eq!(done.skipped_samples, expected_skips);
+                assert_eq!(backend.snapshot.draw_fbo, final_draw_fbo);
+                assert_eq!(backend.snapshot.read_fbo, 9);
+            }
+        }
+    }
+
+    #[test]
     fn blit_destination_tracking_for_default_and_named_fbos() {
         let scope = PresentScope {
             hglrc: 0x1,
@@ -4600,67 +4674,61 @@ mod tests {
     }
 
     #[test]
-    fn debug_string_interning_sanitizes_truncates_and_caps() {
+    fn debug_labels_are_opaque_in_trace_file() {
+        use crate::gl_dispatch::debug_label_supplied;
+        use crate::logging::ScrubContext;
+        use crate::trace_writer::TraceWriter;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const GROUP: &[u8] = b"RiderName=DebugGroupCanary RiderID=GroupIdentifierCanary\0";
+        let object = b"RiderName=ObjectLabelCanary RiderID=ObjectIdentifierCanary".repeat(5);
         let mut tracer = FrameTracer::default();
         let mut backend = MockGlBackend::default();
         tracer.begin_capture(1, &mut backend);
 
-        tracer.record_debug_group(true, Some("line1\r\nline2\t\x07end"));
-        let utf8_long = "é".repeat(100);
-        tracer.record_object_label(0x1702, 42, Some(&utf8_long));
-        tracer.record_debug_group(false, None);
-        tracer.record_debug_group(false, Some(""));
-        tracer.record_debug_group(false, Some("\r\n\t"));
+        tracer.record_debug_group(true, debug_label_supplied(-1, GROUP.as_ptr()));
+        tracer.record_debug_group(true, debug_label_supplied(0, GROUP.as_ptr()));
+        tracer.record_object_label(
+            0x1702,
+            42,
+            debug_label_supplied(object.len() as i32, object.as_ptr()),
+        );
+        tracer.record_debug_group(false, false);
+        tracer.record_debug_group(false, false);
+        tracer.record_object_label(0x1702, 42, debug_label_supplied(0, std::ptr::null()));
 
-        for i in 0..(MAX_DEBUG_STRINGS + 5) {
-            tracer.record_object_label(0x1702, i as u32, Some(&format!("obj_{i}")));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rtzwift-debug-labels-{nonce}"));
+        std::fs::create_dir(&dir).expect("create temp dir");
+        let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+        assert!(writer.submit(tracer.finalize(CoverageReport::default())));
+        writer.shutdown();
+        let trace = std::fs::read_to_string(dir.join("rtzwift-frame-trace-f1.txt"));
+        std::fs::remove_dir_all(dir).expect("remove temp dir");
+
+        let trace = trace.expect("read trace file");
+        for expected in [
+            "seq=1 count=1 DebugGroup { push: true, label_id: Some(1) }",
+            "seq=2 count=1 DebugGroup { push: true, label_id: None }",
+            "seq=3 count=1 ObjectLabel { identifier: 5890, name: 42, label_id: Some(3) }",
+            "seq=4 count=1 DebugGroup { push: false, label_id: None }",
+            "seq=5 count=1 DebugGroup { push: false, label_id: None }",
+            "seq=6 count=1 ObjectLabel { identifier: 5890, name: 42, label_id: None }",
+        ] {
+            assert!(trace.contains(expected));
         }
-
-        let done = tracer.finalize(CoverageReport::default());
-        assert_eq!(done.debug_strings.len(), MAX_DEBUG_STRINGS);
-        assert_eq!(done.debug_strings[0], "line1  line2  end");
-        assert!(done.debug_strings[1].len() <= MAX_DEBUG_STRING_LEN);
-        assert_eq!(done.debug_strings[1], "é".repeat(MAX_DEBUG_STRING_LEN / 2));
-
-        assert!(matches!(
-            done.events[0].kind,
-            EventKind::DebugGroup {
-                push: true,
-                text_idx: Some(0)
-            }
-        ));
-        assert!(matches!(
-            done.events[1].kind,
-            EventKind::ObjectLabel {
-                identifier: 0x1702,
-                name: 42,
-                text_idx: Some(1)
-            }
-        ));
-        assert!(matches!(
-            done.events[2].kind,
-            EventKind::DebugGroup {
-                push: false,
-                text_idx: None
-            }
-        ));
-        assert!(matches!(
-            done.events[3].kind,
-            EventKind::DebugGroup {
-                push: false,
-                text_idx: None
-            }
-        ));
-        assert!(matches!(
-            done.events[4].kind,
-            EventKind::DebugGroup {
-                push: false,
-                text_idx: None
-            }
-        ));
-        assert!(matches!(
-            done.events.last().expect("capped event").kind,
-            EventKind::ObjectLabel { text_idx: None, .. }
-        ));
+        for canary in [
+            "RiderName=",
+            "RiderID=",
+            "DebugGroupCanary",
+            "GroupIdentifierCanary",
+            "ObjectLabelCanary",
+            "ObjectIdentifierCanary",
+        ] {
+            assert!(!trace.contains(canary));
+        }
     }
 }
