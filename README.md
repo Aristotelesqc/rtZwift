@@ -4,8 +4,8 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 
 ## Current status
 
-- **`main` (promoted, stable):** Bootstrap governance commit only (`LICENSE` and the Rust crate have not yet been promoted from `dev` to `main`).
-- **`dev` (integration):** Milestone 1 passthrough proxy (`#7`), `AGPL-3.0-only` license & ToS disclaimer (`#9`), Accepted [ADR 0001](docs/adr/0001-export-forwarding.md) (`#10`), Accepted [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) (`#22`), and rendering research archives (`#18`). Native Zwift validation on Windows (`#2`) is still pending.
+- **`dev` (primary development branch):** Active development happens here. Currently includes the Milestone 1 passthrough proxy (`#7`), `AGPL-3.0-only` license & ToS disclaimer (`#9`), Accepted [ADR 0001](docs/adr/0001-export-forwarding.md) (`#10`), Accepted [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) (`#22`), and rendering research archives (`#18`). Native Zwift validation on Windows (`#2`) is still pending.
+- **`main` (stable release branch):** Intentionally held at the initial governance bootstrap commit until a first build is ready for broader testing.
 - **Open PR `#26` (Milestone 2a, in review):** Implements ADR 0002's 29-hook interception surface (6 WGL + 23 GL 1.1; 339 forward thunks), per-context modern GL dispatch, `GL_TIMESTAMP` deferred timing, and one-shot binary frame tracer (`Refs #3`).
 - **Next milestones & optional tracks:** Native Zwift baseline capture & `docs/frame-anatomy.md` (`#3`), ADR 0003 / PR 2b (`GLStateGuard` Compatibility 4.6, pre-HUD boundary proofs), ADR 0004 / Milestone 2.5 observability & companion CLI (`#23`–`#25`), rendering pipeline milestones (`#4`–`#6`), and independent research tracks (`#11`–`#17`, `#19`–`#21`, `#27`–`#29`).
 
@@ -15,7 +15,7 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 - **Pre-HUD 3D injection:** Intercept the transition between Zwift's 3D world rendering and its 2D HUD overlay so lighting, ambient occlusion, and tone mapping improve the 3D scene while keeping power numbers, leaderboards, and menus crisp and untouched.
 - **Modern screen-space lighting:** Depth linearization and view-space normal reconstruction, Ground Truth Ambient Occlusion (GTAO), Screen-Space Global Illumination (SSGI) with an À-Trous spatial denoiser, and AgX/ACES tone mapping.
 - **Fast iteration:** Live hot-reload of `.glsl` shaders and `config.toml` without restarting Zwift.
-- **Target performance:** Smooth 4K (3840×2160) @ 60 Hz with a tight GPU pass budget (≤ 5 ms for V1 GTAO + AgX; ≤ 8–9 ms with SSGI + denoiser).
+- **Reference performance & hardware flexibility:** 4K (3840×2160) @ 60 Hz is the modern reference for qualification (≤ 5 ms GPU budget for V1 GTAO + AgX; ≤ 8–9 ms with SSGI + denoiser), not a single rigid target — static quality profiles and per-effect scaling (`#19`–`#21`) let different hardware setups favor fidelity, higher frame rates (e.g., 1080p high refresh), or a balance of both.
 
 ## Architecture
 
