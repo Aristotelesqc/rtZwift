@@ -464,13 +464,16 @@ mod platform {
     use windows_sys::Win32::Graphics::OpenGL::HGLRC;
 
     use crate::config::LogLevel;
-    use crate::exports::{IDX_WGL_GET_CURRENT_CONTEXT, IDX_WGL_GET_PROC_ADDRESS};
+    use crate::exports::{
+        IDX_WGL_GET_CURRENT_CONTEXT, IDX_WGL_GET_CURRENT_DC, IDX_WGL_GET_PROC_ADDRESS,
+    };
     use crate::hooks;
     use crate::logging;
     use crate::system_gl::{try_resolve_probe_export_ptr, LastErrorGuard};
     use crate::tracer::EventKind;
 
     type WglGetCurrentContextFn = unsafe extern "system" fn() -> HGLRC;
+    type WglGetCurrentDcFn = unsafe extern "system" fn() -> HDC;
     type WglGetProcAddressFn = unsafe extern "system" fn(*const u8) -> *const c_void;
 
     static WGL_CREATE_CONTEXT_ATTRIBS_ARB_FALLBACK: AtomicUsize = AtomicUsize::new(0);
@@ -483,6 +486,16 @@ mod platform {
             };
             let f: WglGetCurrentContextFn = core::mem::transmute(p.as_ptr());
             f() as usize
+        }
+    }
+
+    pub fn real_current_dc() -> HDC {
+        unsafe {
+            let Some(p) = try_resolve_probe_export_ptr(IDX_WGL_GET_CURRENT_DC) else {
+                return core::ptr::null_mut();
+            };
+            let f: WglGetCurrentDcFn = core::mem::transmute(p.as_ptr());
+            f()
         }
     }
 
@@ -1541,7 +1554,7 @@ mod platform {
 
 #[cfg(windows)]
 pub use platform::{
-    maybe_wrap_proc, real_current_hglrc, refresh_current_context, resolve_internal,
+    maybe_wrap_proc, real_current_dc, real_current_hglrc, refresh_current_context, resolve_internal,
 };
 
 #[cfg(test)]

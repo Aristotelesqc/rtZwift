@@ -279,7 +279,9 @@ WGL_FORWARDING_SCRIPT = textwrap.dedent(
     assert err == 0, f"promoted GL 1.1 hooks left glGetError() = {err}"
 
     assert gl.wglSwapBuffers(hdc) != 0, "wglSwapBuffers failed"
+    assert gl.glGetError() == 0, "wglSwapBuffers left GL error"
     assert gl.wglSwapLayerBuffers(hdc, 1) != 0, "wglSwapLayerBuffers(WGL_SWAP_MAIN_PLANE) failed"
+    assert gl.glGetError() == 0, "wglSwapLayerBuffers left GL error"
     # Exercise wglSwapMultipleBuffers twice to verify warning is logged once.
     gl.wglSwapMultipleBuffers(0, None)
     gl.wglSwapMultipleBuffers(0, None)
@@ -387,7 +389,7 @@ TRACE_FRAME_SCRIPT = textwrap.dedent(
     hglrc = gl.wglCreateContext(hdc)
     assert hglrc and gl.wglMakeCurrent(hdc, hglrc) != 0
 
-    # Swap 1 arms and starts capturing frame 1.
+    # Swap 1 arms and begins capturing frame 2.
     assert gl.wglSwapBuffers(hdc) != 0
     gl.glPushAttrib(0x000FFFFF)
     gl.glViewport(0, 0, 64, 64)
@@ -401,8 +403,10 @@ TRACE_FRAME_SCRIPT = textwrap.dedent(
     err = gl.glGetError()
     assert err == 0, f"trace frame left glGetError() = {err}"
 
-    # Swap 2 finalizes frame 1 and submits trace to background TraceWriter.
+    # Swap 2 finalizes frame 2 and submits trace to background TraceWriter.
     assert gl.wglSwapBuffers(hdc) != 0
+    err_after_swap2 = gl.glGetError()
+    assert err_after_swap2 == 0, f"post-final-swap left glGetError() = {err_after_swap2}"
     assert gl.wglMakeCurrent(None, None) != 0
     assert gl.wglDeleteContext(hglrc) != 0
     user32.ReleaseDC(hwnd, hdc)

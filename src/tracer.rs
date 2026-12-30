@@ -19,15 +19,44 @@
 //! Note: Unit tests using [`MockGlBackend`] validate **proxy logic only**, not
 //! OpenGL behavior, pixel parity, or driver compatibility.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::HashSet;
+
+use crate::trace_writer::DeferredTimingRecord;
 
 pub const TRACE_EVENT_CAPACITY: usize = 4096;
 pub const COLLAPSE_THRESHOLD_NUM: usize = 3;
 pub const COLLAPSE_THRESHOLD_DEN: usize = 4;
 pub const TIMESTAMP_RING_DEPTH: usize = 4;
+pub const MAX_PENDING_TIMESTAMP_AGE: u32 = 64;
 pub const MAX_SAMPLES_PER_TRACE: usize = 16;
 pub const MAX_PROGRAMS_PER_TRACE: usize = 16;
+
+/// Global count of unresolved deferred `GL_TIMESTAMP` pairs across all contexts.
+/// Keeps `Idle` swaps zero-cost when `0`.
+static PENDING_TIMINGS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn pending_timings_count() -> usize {
+    PENDING_TIMINGS_COUNT.load(Ordering::Acquire)
+}
+
+#[inline]
+fn add_pending_timings(n: usize) {
+    if n > 0 {
+        PENDING_TIMINGS_COUNT.fetch_add(n, Ordering::Release);
+    }
+}
+
+#[inline]
+fn sub_pending_timings(n: usize) {
+    if n == 0 {
+        return;
+    }
+    let _ = PENDING_TIMINGS_COUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(n))
+    });
+}
 
 // Common OpenGL constants used by tracer snapshots and readback hygiene.
 pub const GL_FALSE: u8 = 0;
@@ -36,7 +65,15 @@ pub const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
 pub const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
 pub const GL_STENCIL_BUFFER_BIT: u32 = 0x0000_0400;
 pub const GL_NEAREST: u32 = 0x2600;
+pub const GL_INT: u32 = 0x1404;
+pub const GL_UNSIGNED_INT: u32 = 0x1405;
 pub const GL_FLOAT: u32 = 0x1406;
+pub const GL_UNSIGNED_NORMALIZED: u32 = 0x8C17;
+pub const GL_SIGNED_NORMALIZED: u32 = 0x8F9C;
+pub const GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: u32 = 0x8211;
+pub const GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL: u32 = 0x8CD2;
+pub const GL_CONTEXT_PROFILE_MASK: u32 = 0x9126;
+pub const GL_CONTEXT_CORE_PROFILE_BIT: i32 = 0x0000_0001;
 pub const GL_RGBA: u32 = 0x1908;
 pub const GL_DEPTH_COMPONENT: u32 = 0x1902;
 pub const GL_RGBA16F: u32 = 0x881A;
@@ -199,7 +236,51 @@ impl Default for GlStateSnapshot {
     }
 }
 
-/// Saved pixel-pack, PBO, read-clamp, and Compatibility pixel-transfer state.
+/// Classification of a color attachment's component type for readback eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorComponentType {
+    NormalizedOrFloat,
+    Integer,
+    Unsupported,
+}
+
+/// Legacy Compatibility pixel-transfer state (never queried on Core profiles).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegacyPixelTransferState {
+    pub map_color: i32,
+    pub map_stencil: i32,
+    pub red_scale: f32,
+    pub green_scale: f32,
+    pub blue_scale: f32,
+    pub alpha_scale: f32,
+    pub depth_scale: f32,
+    pub red_bias: f32,
+    pub green_bias: f32,
+    pub blue_bias: f32,
+    pub alpha_bias: f32,
+    pub depth_bias: f32,
+}
+
+impl Default for LegacyPixelTransferState {
+    fn default() -> Self {
+        Self {
+            map_color: 0,
+            map_stencil: 0,
+            red_scale: 1.0,
+            green_scale: 1.0,
+            blue_scale: 1.0,
+            alpha_scale: 1.0,
+            depth_scale: 1.0,
+            red_bias: 0.0,
+            green_bias: 0.0,
+            blue_bias: 0.0,
+            alpha_bias: 0.0,
+            depth_bias: 0.0,
+        }
+    }
+}
+
+/// Saved pixel-pack, PBO, read-clamp, and optional Compatibility pixel-transfer state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadbackState {
     pub read_fbo: u32,
@@ -214,18 +295,7 @@ pub struct ReadbackState {
     pub pack_swap_bytes: i32,
     pub pack_lsb_first: i32,
     pub clamp_read_color: i32,
-    pub map_color: i32,
-    pub map_stencil: i32,
-    pub red_scale: f32,
-    pub green_scale: f32,
-    pub blue_scale: f32,
-    pub alpha_scale: f32,
-    pub depth_scale: f32,
-    pub red_bias: f32,
-    pub green_bias: f32,
-    pub blue_bias: f32,
-    pub alpha_bias: f32,
-    pub depth_bias: f32,
+    pub legacy_pixel_transfer: Option<LegacyPixelTransferState>,
 }
 
 impl Default for ReadbackState {
@@ -243,18 +313,7 @@ impl Default for ReadbackState {
             pack_swap_bytes: 0,
             pack_lsb_first: 0,
             clamp_read_color: 0,
-            map_color: 0,
-            map_stencil: 0,
-            red_scale: 1.0,
-            green_scale: 1.0,
-            blue_scale: 1.0,
-            alpha_scale: 1.0,
-            depth_scale: 1.0,
-            red_bias: 0.0,
-            green_bias: 0.0,
-            blue_bias: 0.0,
-            alpha_bias: 0.0,
-            depth_bias: 0.0,
+            legacy_pixel_transfer: None,
         }
     }
 }
@@ -584,9 +643,12 @@ pub trait GlProbeBackend {
         true
     }
     fn query_color_encoding(&mut self, fbo: u32) -> u32;
+    fn query_color_component_type(&mut self, _fbo: u32) -> ColorComponentType {
+        ColorComponentType::NormalizedOrFloat
+    }
     fn query_attachment(&mut self, fbo: u32, attachment: u32) -> AttachmentInfo;
     fn save_readback_state(&mut self) -> ReadbackState;
-    fn neutralize_readback_state(&mut self, target_fbo: u32);
+    fn neutralize_readback_state(&mut self, target_fbo: u32, force_read_buffer: bool);
     fn restore_readback_state(&mut self, state: &ReadbackState);
     fn save_msaa_resolve_state(&mut self) -> MsaaResolveState;
     fn neutralize_msaa_resolve_state(&mut self);
@@ -598,8 +660,11 @@ pub trait GlProbeBackend {
     fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo>;
     fn save_query_buffer_binding(&mut self) -> u32;
     fn set_query_buffer_binding(&mut self, buffer: u32);
-    fn begin_timestamp_span(&mut self) {}
+    fn begin_timestamp_span(&mut self, _frame: u64) {}
     fn end_timestamp_span(&mut self) {}
+    fn poll_pending_timestamps(&mut self, _increment_age: bool) -> Vec<DeferredTimingRecord> {
+        Vec::new()
+    }
     fn timestamp_summary(&self) -> TimestampSummary {
         TimestampSummary::default()
     }
@@ -681,15 +746,35 @@ pub fn compute_depth_stats(depths: &[f32]) -> Option<DepthStats> {
 /// Lives per-context inside `ProxyGlObjects` so destroyed contexts never leave
 /// stale query IDs behind. Never uses `GL_TIME_ELAPSED`, avoiding `0x502`
 /// collisions with host queries.
-#[derive(Debug)]
+/// Lifecycle state of a single `GL_TIMESTAMP` query pair slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuerySlotState {
+    Free,
+    Active { frame: u64 },
+    Pending { frame: u64, age: u32 },
+}
+
 pub struct TimestampRing {
-    slots: [Option<(u32, u32)>; TIMESTAMP_RING_DEPTH],
-    active_slot: Option<(usize, u32, u32)>,
-    write_idx: usize,
+    slot_states: [QuerySlotState; TIMESTAMP_RING_DEPTH],
+    slot_queries: [Option<(u32, u32)>; TIMESTAMP_RING_DEPTH],
     pub completed_samples: u64,
     pub missed_samples: u64,
     pub last_duration_ns: Option<u64>,
     pub query_buffer_object_supported: bool,
+}
+
+impl core::fmt::Debug for TimestampRing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TimestampRing")
+            .field("completed_samples", &self.completed_samples)
+            .field("missed_samples", &self.missed_samples)
+            .field("last_duration_ns", &self.last_duration_ns)
+            .field(
+                "query_buffer_object_supported",
+                &self.query_buffer_object_supported,
+            )
+            .finish()
+    }
 }
 
 impl Default for TimestampRing {
@@ -701,9 +786,8 @@ impl Default for TimestampRing {
 impl TimestampRing {
     pub const fn new() -> Self {
         Self {
-            slots: [None; TIMESTAMP_RING_DEPTH],
-            active_slot: None,
-            write_idx: 0,
+            slot_states: [QuerySlotState::Free; TIMESTAMP_RING_DEPTH],
+            slot_queries: [None; TIMESTAMP_RING_DEPTH],
             completed_samples: 0,
             missed_samples: 0,
             last_duration_ns: None,
@@ -711,52 +795,165 @@ impl TimestampRing {
         }
     }
 
-    /// Returns the oldest ring slot waiting to be polled, if no span is active.
-    pub fn pending_poll(&self) -> Option<(u32, u32)> {
-        if self.active_slot.is_some() {
-            return None;
-        }
-        self.slots[self.write_idx]
+    pub fn has_pending(&self) -> bool {
+        self.slot_states
+            .iter()
+            .any(|s| matches!(s, QuerySlotState::Pending { .. }))
     }
 
-    /// Records the poll outcome for the oldest ring slot (when present) and
-    /// opens a new begin timestamp for the current frame/capture span.
-    pub fn begin_span<E>(&mut self, qbo_supported: bool, poll_result: Option<u64>, emit_begin: E)
+    pub fn pending_count(&self) -> usize {
+        self.slot_states
+            .iter()
+            .filter(|s| matches!(s, QuerySlotState::Pending { .. }))
+            .count()
+    }
+
+    /// Opens a begin timestamp on a `Free` slot (never overwriting a `Pending` slot).
+    pub fn begin_span<E>(&mut self, frame: u64, qbo_supported: bool, emit_begin: E)
     where
         E: FnOnce(usize) -> Option<(u32, u32)>,
     {
-        if self.active_slot.is_some() {
+        if self
+            .slot_states
+            .iter()
+            .any(|s| matches!(s, QuerySlotState::Active { .. }))
+        {
             return;
         }
         self.query_buffer_object_supported = qbo_supported;
-        let slot = self.write_idx;
-        if self.slots[slot].is_some() {
-            match poll_result {
-                Some(ns) => {
-                    self.completed_samples += 1;
-                    self.last_duration_ns = Some(ns);
-                }
-                None => {
-                    self.missed_samples += 1;
-                }
-            }
-        }
+        let Some(slot) = self
+            .slot_states
+            .iter()
+            .position(|s| matches!(s, QuerySlotState::Free))
+        else {
+            self.missed_samples += 1;
+            return;
+        };
         if let Some((begin_q, end_q)) = emit_begin(slot) {
-            self.active_slot = Some((slot, begin_q, end_q));
+            self.slot_queries[slot] = Some((begin_q, end_q));
+            self.slot_states[slot] = QuerySlotState::Active { frame };
         }
     }
 
-    /// Records the end timestamp for the currently open span and advances the ring.
-    pub fn end_span<E>(&mut self, mut emit_end: E)
+    /// Closes the currently active timestamp span and marks it `Pending`.
+    /// Returns `true` if a slot transitioned from `Active` to `Pending`.
+    pub fn end_span<E>(&mut self, emit_end: E) -> bool
     where
-        E: FnMut(u32),
+        E: FnOnce(u32),
     {
-        let Some((slot, begin_q, end_q)) = self.active_slot.take() else {
-            return;
+        let Some((slot, frame)) = self
+            .slot_states
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| match s {
+                QuerySlotState::Active { frame } => Some((i, *frame)),
+                _ => None,
+            })
+        else {
+            return false;
         };
-        emit_end(end_q);
-        self.slots[slot] = Some((begin_q, end_q));
-        self.write_idx = (slot + 1) % TIMESTAMP_RING_DEPTH;
+        if let Some((_, end_q)) = self.slot_queries[slot] {
+            emit_end(end_q);
+            self.slot_states[slot] = QuerySlotState::Pending { frame, age: 0 };
+            return true;
+        }
+        self.slot_states[slot] = QuerySlotState::Free;
+        false
+    }
+
+    /// Polls all `Pending` slots non-blockingly and frees resolved or timed-out slots.
+    pub fn poll_pending<P>(&mut self, increment_age: bool, mut poll: P) -> Vec<DeferredTimingRecord>
+    where
+        P: FnMut(u32, u32) -> Option<u64>,
+    {
+        let mut resolved = Vec::new();
+        for i in 0..TIMESTAMP_RING_DEPTH {
+            let QuerySlotState::Pending { frame, age } = self.slot_states[i] else {
+                continue;
+            };
+            let Some((begin_q, end_q)) = self.slot_queries[i] else {
+                self.slot_states[i] = QuerySlotState::Free;
+                resolved.push(DeferredTimingRecord {
+                    frame,
+                    duration_ns: None,
+                    status: "missing_query_handles",
+                });
+                continue;
+            };
+            if let Some(ns) = poll(begin_q, end_q) {
+                self.slot_states[i] = QuerySlotState::Free;
+                self.completed_samples += 1;
+                self.last_duration_ns = Some(ns);
+                resolved.push(DeferredTimingRecord {
+                    frame,
+                    duration_ns: Some(ns),
+                    status: "ready",
+                });
+            } else if increment_age {
+                let next_age = age.saturating_add(1);
+                if next_age >= MAX_PENDING_TIMESTAMP_AGE {
+                    self.slot_states[i] = QuerySlotState::Free;
+                    self.missed_samples += 1;
+                    resolved.push(DeferredTimingRecord {
+                        frame,
+                        duration_ns: None,
+                        status: "timeout_unavailable",
+                    });
+                } else {
+                    self.slot_states[i] = QuerySlotState::Pending {
+                        frame,
+                        age: next_age,
+                    };
+                }
+            }
+        }
+        resolved
+    }
+
+    /// Drains all `Active` / `Pending` slots during context teardown.
+    pub fn drain_for_teardown(
+        &mut self,
+        mut poll_opt: Option<&mut dyn FnMut(u32, u32) -> Option<u64>>,
+    ) -> (Vec<DeferredTimingRecord>, usize) {
+        let mut out = Vec::new();
+        let mut pending_drained = 0usize;
+        for i in 0..TIMESTAMP_RING_DEPTH {
+            match self.slot_states[i] {
+                QuerySlotState::Free => {}
+                QuerySlotState::Active { frame } => {
+                    self.slot_states[i] = QuerySlotState::Free;
+                    self.missed_samples += 1;
+                    out.push(DeferredTimingRecord {
+                        frame,
+                        duration_ns: None,
+                        status: "context_deleted_unavailable",
+                    });
+                }
+                QuerySlotState::Pending { frame, .. } => {
+                    self.slot_states[i] = QuerySlotState::Free;
+                    pending_drained += 1;
+                    let maybe_ns = self.slot_queries[i]
+                        .and_then(|(b, e)| poll_opt.as_deref_mut().and_then(|p| p(b, e)));
+                    if let Some(ns) = maybe_ns {
+                        self.completed_samples += 1;
+                        self.last_duration_ns = Some(ns);
+                        out.push(DeferredTimingRecord {
+                            frame,
+                            duration_ns: Some(ns),
+                            status: "ready_at_teardown",
+                        });
+                    } else {
+                        self.missed_samples += 1;
+                        out.push(DeferredTimingRecord {
+                            frame,
+                            duration_ns: None,
+                            status: "context_deleted_unavailable",
+                        });
+                    }
+                }
+            }
+        }
+        (out, pending_drained)
     }
 
     pub fn summary(&self) -> TimestampSummary {
@@ -773,6 +970,7 @@ impl TimestampRing {
 pub struct FrameTracer {
     state: TracerState,
     scope: Option<PresentScope>,
+    scoped_frame_count: u64,
     hotkey_was_down: bool,
     trace_on_frame_fired: bool,
     capturing_frame: u64,
@@ -813,6 +1011,7 @@ impl FrameTracer {
         Self {
             state: TracerState::Idle,
             scope: None,
+            scoped_frame_count: 0,
             hotkey_was_down: false,
             trace_on_frame_fired: false,
             capturing_frame: 0,
@@ -851,8 +1050,22 @@ impl FrameTracer {
         self.scope
     }
 
+    pub fn scoped_frame_count(&self) -> u64 {
+        self.scoped_frame_count
+    }
+
     pub fn is_capturing(&self) -> bool {
         self.state == TracerState::Capturing
+    }
+
+    pub fn capturing_scope(&self) -> Option<PresentScope> {
+        (self.state == TracerState::Capturing)
+            .then_some(self.scope)
+            .flatten()
+    }
+
+    pub fn is_capturing_for(&self, active: Option<PresentScope>) -> bool {
+        matches!((self.capturing_scope(), active), (Some(a), Some(b)) if a == b)
     }
 
     pub fn is_trace_on_frame_fired(&self) -> bool {
@@ -880,13 +1093,14 @@ impl FrameTracer {
         }
     }
 
-    /// Resets `PresentScope` and aborts any in-flight capture when the tracked
-    /// `HGLRC` is destroyed. Returns `true` if the tracked scope was cleared.
+    /// Resets `PresentScope` and `scoped_frame_count`, aborting any in-flight
+    /// capture when the tracked `HGLRC` is destroyed. Returns `true` if cleared.
     pub fn on_context_deleted(&mut self, hglrc: usize) -> bool {
         if hglrc == 0 || !self.scope.is_some_and(|s| s.hglrc == hglrc) {
             return false;
         }
         self.scope = None;
+        self.scoped_frame_count = 0;
         self.state = TracerState::Idle;
         self.events.clear();
         self.samples.clear();
@@ -898,6 +1112,18 @@ impl FrameTracer {
         self.state_dirty = false;
         self.last_draw_key = None;
         true
+    }
+
+    /// Polls any pending deferred timestamp queries on subsequent matching presents.
+    pub fn poll_deferred_timings<B: GlProbeBackend>(
+        &mut self,
+        scope: PresentScope,
+        backend: &mut B,
+    ) -> Vec<DeferredTimingRecord> {
+        if self.scope != Some(scope) {
+            return Vec::new();
+        }
+        backend.poll_pending_timestamps(true)
     }
 
     /// Samples `BeforePresent` and closes the GPU timestamp span before the host
@@ -923,17 +1149,14 @@ impl FrameTracer {
     }
 
     /// Evaluates rising-edge foreground hotkey and `trace_on_frame` trigger on
-    /// a presenting `(hglrc, hwnd)` swap.
+    /// a presenting `(hglrc, hwnd)` swap using the scope-local frame counter.
     ///
-    /// `trace_on_frame` semantics (strictly non-overlapping for all `N >= 1`):
-    /// - `N = 1`: captures the swap-1 boundary snapshot and returns at swap 1.
-    /// - `N >= 2`: arms and begins capturing at swap `N - 1`, finalizing at swap `N`.
+    /// Returns `(completed_trace, deferred_timings_resolved_immediately)`.
     #[allow(clippy::too_many_arguments)]
     pub fn on_present_swap<B: GlProbeBackend>(
         &mut self,
         scope: PresentScope,
         successful: bool,
-        frame: u64,
         win_w: i32,
         win_h: i32,
         hotkey_down: bool,
@@ -941,12 +1164,15 @@ impl FrameTracer {
         trace_on_frame: u64,
         backend: &mut B,
         coverage: CoverageReport,
-    ) -> Option<CompletedTrace> {
+    ) -> (Option<CompletedTrace>, Vec<DeferredTimingRecord>) {
         // Scope strictly to the active presenting (context, window) pair.
         let tracked = *self.scope.get_or_insert(scope);
         if tracked != scope || !successful {
-            return None;
+            return (None, Vec::new());
         }
+
+        self.scoped_frame_count += 1;
+        let frame = self.scoped_frame_count;
 
         let resized =
             (win_w > 0 && win_h > 0) && (self.window_width != win_w || self.window_height != win_h);
@@ -973,11 +1199,16 @@ impl FrameTracer {
                 self.trace_on_frame_fired = true;
                 self.begin_capture(1, backend);
                 backend.end_timestamp_span();
+                let resolved = backend.poll_pending_timestamps(false);
                 let timing = backend.timestamp_summary();
+                let deferred = resolved
+                    .into_iter()
+                    .filter(|r| r.frame != 1)
+                    .collect::<Vec<_>>();
                 self.state = TracerState::Finalizing;
                 let completed = self.finalize_with_timing(coverage, timing);
                 self.state = TracerState::Idle;
-                return Some(completed);
+                return (Some(completed), deferred);
             } else if trace_on_frame >= 2 && frame + 1 == trace_on_frame {
                 self.state = TracerState::Armed;
             }
@@ -990,20 +1221,26 @@ impl FrameTracer {
                     self.fbo_has_draws = false;
                 }
                 backend.end_timestamp_span();
+                let resolved = backend.poll_pending_timestamps(false);
                 let timing = backend.timestamp_summary();
+                let cur_frame = self.capturing_frame;
+                let deferred = resolved
+                    .into_iter()
+                    .filter(|r| r.frame != cur_frame)
+                    .collect::<Vec<_>>();
                 self.state = TracerState::Finalizing;
                 let completed = self.finalize_with_timing(coverage, timing);
                 self.state = TracerState::Idle;
-                Some(completed)
+                (Some(completed), deferred)
             }
             TracerState::Armed => {
                 if trace_on_frame >= 2 && frame + 1 == trace_on_frame {
                     self.trace_on_frame_fired = true;
                 }
                 self.begin_capture(frame + 1, backend);
-                None
+                (None, Vec::new())
             }
-            TracerState::Idle | TracerState::Finalizing => None,
+            TracerState::Idle | TracerState::Finalizing => (None, Vec::new()),
         }
     }
 
@@ -1025,7 +1262,7 @@ impl FrameTracer {
         self.state_dirty = false;
         self.last_draw_key = None;
 
-        backend.begin_timestamp_span();
+        backend.begin_timestamp_span(frame);
 
         // Mid-ride initial state snapshot (does not depend on Idle shadowing).
         let snap = backend.snapshot_state();
@@ -1396,11 +1633,25 @@ impl FrameTracer {
         let mut depth_stats = None;
         let mut note = None;
 
+        let has_color = color_att.object_type != AttachmentObjectType::None;
+        let color_comp = if has_color {
+            backend.query_color_component_type(fbo)
+        } else {
+            ColorComponentType::Unsupported
+        };
+
         if w <= 0 || h <= 0 {
             note = Some("skipped_empty_dimensions");
         } else if sample_buffers > 0 {
-            // ADR 0002 §4: never call glReadPixels directly on MSAA targets.
-            if self.conditional_render_active || backend.is_conditional_render_active() {
+            // ADR 0002 §4 + A1/A6: never call glReadPixels or allocate/blit resolve_fbo
+            // unless there is an eligible normalized/float color attachment.
+            if !has_color {
+                note = Some("msaa_no_color_attachment; msaa_depth_unavailable");
+            } else if color_comp == ColorComponentType::Integer {
+                note = Some("skipped_integer_color_attachment");
+            } else if color_comp != ColorComponentType::NormalizedOrFloat {
+                note = Some("skipped_unsupported_color_component_type");
+            } else if self.conditional_render_active || backend.is_conditional_render_active() {
                 note = Some("msaa_resolve_skipped_conditional_render_active");
             } else {
                 let resolve_state = backend.save_msaa_resolve_state();
@@ -1414,7 +1665,7 @@ impl FrameTracer {
                 let ok = dst_fbo != 0 && backend.blit_resolve_color(fbo, dst_fbo, w, h);
                 if ok {
                     let rb_state = backend.save_readback_state();
-                    backend.neutralize_readback_state(dst_fbo);
+                    backend.neutralize_readback_state(dst_fbo, true);
                     color_stats = backend
                         .read_color_grid_rgba(w, h)
                         .and_then(|v| compute_color_stats(&v));
@@ -1426,19 +1677,28 @@ impl FrameTracer {
                 backend.restore_msaa_resolve_state(&resolve_state);
             }
         } else {
-            let rb_state = backend.save_readback_state();
-            backend.neutralize_readback_state(fbo);
-            if color_att.object_type != AttachmentObjectType::None {
-                color_stats = backend
-                    .read_color_grid_rgba(w, h)
-                    .and_then(|v| compute_color_stats(&v));
+            let can_read_color = has_color && color_comp == ColorComponentType::NormalizedOrFloat;
+            let can_read_depth = depth_att.object_type != AttachmentObjectType::None;
+            if can_read_color || can_read_depth {
+                let rb_state = backend.save_readback_state();
+                backend.neutralize_readback_state(fbo, can_read_color);
+                if can_read_color {
+                    color_stats = backend
+                        .read_color_grid_rgba(w, h)
+                        .and_then(|v| compute_color_stats(&v));
+                }
+                if can_read_depth {
+                    depth_stats = backend
+                        .read_depth_grid(w, h)
+                        .and_then(|v| compute_depth_stats(&v));
+                }
+                backend.restore_readback_state(&rb_state);
             }
-            if depth_att.object_type != AttachmentObjectType::None {
-                depth_stats = backend
-                    .read_depth_grid(w, h)
-                    .and_then(|v| compute_depth_stats(&v));
+            if has_color && color_comp == ColorComponentType::Integer {
+                note = Some("skipped_integer_color_attachment");
+            } else if has_color && color_comp == ColorComponentType::Unsupported {
+                note = Some("skipped_unsupported_color_component_type");
             }
-            backend.restore_readback_state(&rb_state);
         }
 
         if let Some(prev) = saved_read_fbo {
@@ -1548,16 +1808,82 @@ pub mod real_gl {
         pub queries: [u32; TIMESTAMP_RING_DEPTH * 2],
         pub cached_gl_version: Option<(i32, i32)>,
         pub cached_has_qbo: Option<bool>,
+        pub cached_is_core_profile: Option<bool>,
         pub timestamp_ring: TimestampRing,
     }
 
     impl ProxyGlObjects {
-        /// Deletes all owned GL objects and resets per-context caches/ring state.
+        /// Drains pending timestamp slots without issuing any GL calls (for
+        /// non-current context deletion).
+        pub fn drain_pending_cpu_only(&mut self) -> Vec<DeferredTimingRecord> {
+            let (out, pending_drained) = self.timestamp_ring.drain_for_teardown(None);
+            sub_pending_timings(pending_drained);
+            self.cached_gl_version = None;
+            self.cached_has_qbo = None;
+            self.cached_is_core_profile = None;
+            self.timestamp_ring = TimestampRing::new();
+            out
+        }
+
+        /// Deletes all owned GL objects, performs a final non-blocking poll of
+        /// pending timestamps, and resets per-context caches/ring state.
         ///
         /// # Safety
         /// Must only be called while the owning `HGLRC` is current on the
         /// calling thread (before forwarding `wglDeleteContext`).
-        pub unsafe fn delete_all_current(&mut self) {
+        pub unsafe fn delete_all_current(&mut self) -> Vec<DeferredTimingRecord> {
+            let drained = if self.timestamp_ring.has_pending() {
+                let qbo = self.cached_has_qbo.unwrap_or(false);
+                let saved_qbo = if qbo {
+                    let mut prev = 0i32;
+                    if let Some(p) = try_resolve_probe_export_ptr(IDX_GL_GET_INTEGERV) {
+                        let f: GlGetIntegervFn = core::mem::transmute(p.as_ptr());
+                        f(GL_QUERY_BUFFER_BINDING, &mut prev);
+                    }
+                    if prev != 0 {
+                        if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::BindBuffer) {
+                            let f: GlBindBufferFn = core::mem::transmute(p.as_ptr());
+                            f(GL_QUERY_BUFFER, 0);
+                        }
+                    }
+                    Some(prev as u32)
+                } else {
+                    None
+                };
+                let mut poll_fn = |begin_q: u32, end_q: u32| -> Option<u64> {
+                    let av = gl_dispatch::resolve_internal(InternalProcId::GetQueryObjectuiv)?;
+                    let res = gl_dispatch::resolve_internal(InternalProcId::GetQueryObjectui64v)?;
+                    let get_u32: GlGetQueryObjUivFn = core::mem::transmute(av.as_ptr());
+                    let get_u64: GlGetQueryObjUi64vFn = core::mem::transmute(res.as_ptr());
+                    let mut avail = 0u32;
+                    get_u32(end_q, GL_QUERY_RESULT_AVAILABLE, &mut avail);
+                    if avail == 0 {
+                        return None;
+                    }
+                    let mut t0 = 0u64;
+                    let mut t1 = 0u64;
+                    get_u64(begin_q, GL_QUERY_RESULT, &mut t0);
+                    get_u64(end_q, GL_QUERY_RESULT, &mut t1);
+                    Some(t1.saturating_sub(t0))
+                };
+                let (out, pending_drained) =
+                    self.timestamp_ring.drain_for_teardown(Some(&mut poll_fn));
+                if let Some(prev) = saved_qbo {
+                    if prev != 0 {
+                        if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::BindBuffer) {
+                            let f: GlBindBufferFn = core::mem::transmute(p.as_ptr());
+                            f(GL_QUERY_BUFFER, prev);
+                        }
+                    }
+                }
+                sub_pending_timings(pending_drained);
+                out
+            } else {
+                let (out, pending_drained) = self.timestamp_ring.drain_for_teardown(None);
+                sub_pending_timings(pending_drained);
+                out
+            };
+
             if self.resolve_fbo != 0 {
                 if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::DeleteFramebuffers) {
                     let f: GlDeleteFramebuffersFn = core::mem::transmute(p.as_ptr());
@@ -1585,7 +1911,9 @@ pub mod real_gl {
             }
             self.cached_gl_version = None;
             self.cached_has_qbo = None;
+            self.cached_is_core_profile = None;
             self.timestamp_ring = TimestampRing::new();
+            drained
         }
     }
 
@@ -1722,6 +2050,67 @@ pub mod real_gl {
             }
             self.objects.cached_gl_version = Some(ver);
             ver
+        }
+
+        unsafe fn is_core_profile(&mut self) -> bool {
+            if let Some(is_core) = self.objects.cached_is_core_profile {
+                return is_core;
+            }
+            let ver = self.gl_version();
+            let is_core = if ver >= (3, 2) {
+                (self.get_int(GL_CONTEXT_PROFILE_MASK) & GL_CONTEXT_CORE_PROFILE_BIT) != 0
+            } else {
+                false
+            };
+            self.objects.cached_is_core_profile = Some(is_core);
+            is_core
+        }
+
+        fn query_color_component_type_inner(&mut self, fbo: u32) -> ColorComponentType {
+            unsafe {
+                if self.gl_version() < (3, 0) {
+                    return ColorComponentType::NormalizedOrFloat;
+                }
+                let Some(p) =
+                    gl_dispatch::resolve_internal(InternalProcId::GetFramebufferAttachmentParamiv)
+                else {
+                    return ColorComponentType::Unsupported;
+                };
+                let f: GlGetFbAttParamivFn = core::mem::transmute(p.as_ptr());
+                let att = if fbo == 0 {
+                    if self.get_bool(GL_DOUBLEBUFFER) {
+                        GL_BACK_LEFT
+                    } else {
+                        GL_FRONT_LEFT
+                    }
+                } else {
+                    GL_COLOR_ATTACHMENT0
+                };
+                let mut obj_type = 0i32;
+                f(
+                    GL_READ_FRAMEBUFFER,
+                    att,
+                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                    &mut obj_type,
+                );
+                if obj_type == 0 {
+                    return ColorComponentType::Unsupported;
+                }
+                let mut comp = 0i32;
+                f(
+                    GL_READ_FRAMEBUFFER,
+                    att,
+                    GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE,
+                    &mut comp,
+                );
+                match comp as u32 {
+                    GL_UNSIGNED_NORMALIZED | GL_SIGNED_NORMALIZED | GL_FLOAT => {
+                        ColorComponentType::NormalizedOrFloat
+                    }
+                    GL_INT | GL_UNSIGNED_INT => ColorComponentType::Integer,
+                    _ => ColorComponentType::Unsupported,
+                }
+            }
         }
 
         unsafe fn has_extension(&mut self, name: &str) -> bool {
@@ -1922,6 +2311,10 @@ pub mod real_gl {
             }
         }
 
+        fn query_color_component_type(&mut self, fbo: u32) -> ColorComponentType {
+            self.query_color_component_type_inner(fbo)
+        }
+
         fn query_attachment(&mut self, fbo: u32, attachment: u32) -> AttachmentInfo {
             if fbo == 0 {
                 unsafe {
@@ -2015,6 +2408,14 @@ pub mod real_gl {
                 match obj_type as u32 {
                     GL_TEXTURE => {
                         let tex = obj_name as u32;
+                        let mut tex_level = 0i32;
+                        f(
+                            GL_DRAW_FRAMEBUFFER,
+                            attachment,
+                            GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL,
+                            &mut tex_level,
+                        );
+                        let level = tex_level.max(0);
                         let (mut w, mut h, mut fmt, mut s) = (0, 0, 0, 0);
                         // Prefer GL 4.5 DSA queries to avoid binding mismatch errors.
                         if ver >= (4, 5) {
@@ -2033,11 +2434,11 @@ pub mod real_gl {
                                 let mut target = 0i32;
                                 get_tp(tex, GL_TEXTURE_TARGET, &mut target);
                                 let is_msaa = target as u32 == GL_TEXTURE_2D_MULTISAMPLE;
-                                get_tlp(tex, 0, GL_TEXTURE_WIDTH, &mut w);
-                                get_tlp(tex, 0, GL_TEXTURE_HEIGHT, &mut h);
-                                get_tlp(tex, 0, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
+                                get_tlp(tex, level, GL_TEXTURE_WIDTH, &mut w);
+                                get_tlp(tex, level, GL_TEXTURE_HEIGHT, &mut h);
+                                get_tlp(tex, level, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
                                 if is_msaa {
-                                    get_tlp(tex, 0, GL_TEXTURE_SAMPLES, &mut s);
+                                    get_tlp(tex, level, GL_TEXTURE_SAMPLES, &mut s);
                                 }
                                 return AttachmentInfo {
                                     object_type: if is_msaa {
@@ -2070,11 +2471,11 @@ pub mod real_gl {
                             let bind: GlBindTextureFn = core::mem::transmute(bt.as_ptr());
                             let get_lvl: GlGetTexLevelParamivFn = core::mem::transmute(gt.as_ptr());
                             bind(target, tex);
-                            get_lvl(target, 0, GL_TEXTURE_WIDTH, &mut w);
-                            get_lvl(target, 0, GL_TEXTURE_HEIGHT, &mut h);
-                            get_lvl(target, 0, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
+                            get_lvl(target, level, GL_TEXTURE_WIDTH, &mut w);
+                            get_lvl(target, level, GL_TEXTURE_HEIGHT, &mut h);
+                            get_lvl(target, level, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
                             if is_msaa {
-                                get_lvl(target, 0, GL_TEXTURE_SAMPLES, &mut s);
+                                get_lvl(target, level, GL_TEXTURE_SAMPLES, &mut s);
                             }
                             bind(target, prev);
                         }
@@ -2139,6 +2540,7 @@ pub mod real_gl {
         fn save_readback_state(&mut self) -> ReadbackState {
             unsafe {
                 let ver = self.gl_version();
+                let is_core = self.is_core_profile();
                 let (read_fbo, clamp_read_color) = if ver >= (3, 0) {
                     (
                         self.get_int(GL_READ_FRAMEBUFFER_BINDING) as u32,
@@ -2160,6 +2562,24 @@ pub mod real_gl {
                 } else {
                     (0, 0)
                 };
+                let legacy_pixel_transfer = if !is_core {
+                    Some(LegacyPixelTransferState {
+                        map_color: self.get_int(GL_MAP_COLOR),
+                        map_stencil: self.get_int(GL_MAP_STENCIL),
+                        red_scale: self.get_float(GL_RED_SCALE),
+                        green_scale: self.get_float(GL_GREEN_SCALE),
+                        blue_scale: self.get_float(GL_BLUE_SCALE),
+                        alpha_scale: self.get_float(GL_ALPHA_SCALE),
+                        depth_scale: self.get_float(GL_DEPTH_SCALE),
+                        red_bias: self.get_float(GL_RED_BIAS),
+                        green_bias: self.get_float(GL_GREEN_BIAS),
+                        blue_bias: self.get_float(GL_BLUE_BIAS),
+                        alpha_bias: self.get_float(GL_ALPHA_BIAS),
+                        depth_bias: self.get_float(GL_DEPTH_BIAS),
+                    })
+                } else {
+                    None
+                };
                 ReadbackState {
                     read_fbo,
                     read_buffer: self.get_int(GL_READ_BUFFER) as u32,
@@ -2173,27 +2593,19 @@ pub mod real_gl {
                     pack_swap_bytes: self.get_int(GL_PACK_SWAP_BYTES),
                     pack_lsb_first: self.get_int(GL_PACK_LSB_FIRST),
                     clamp_read_color,
-                    map_color: self.get_int(GL_MAP_COLOR),
-                    map_stencil: self.get_int(GL_MAP_STENCIL),
-                    red_scale: self.get_float(GL_RED_SCALE),
-                    green_scale: self.get_float(GL_GREEN_SCALE),
-                    blue_scale: self.get_float(GL_BLUE_SCALE),
-                    alpha_scale: self.get_float(GL_ALPHA_SCALE),
-                    depth_scale: self.get_float(GL_DEPTH_SCALE),
-                    red_bias: self.get_float(GL_RED_BIAS),
-                    green_bias: self.get_float(GL_GREEN_BIAS),
-                    blue_bias: self.get_float(GL_BLUE_BIAS),
-                    alpha_bias: self.get_float(GL_ALPHA_BIAS),
-                    depth_bias: self.get_float(GL_DEPTH_BIAS),
+                    legacy_pixel_transfer,
                 }
             }
         }
 
-        fn neutralize_readback_state(&mut self, target_fbo: u32) {
+        fn neutralize_readback_state(&mut self, target_fbo: u32, force_read_buffer: bool) {
             unsafe {
                 let ver = self.gl_version();
-                let mode = self.canonical_read_buffer(target_fbo);
-                self.read_buffer(mode);
+                let is_core = self.is_core_profile();
+                if force_read_buffer {
+                    let mode = self.canonical_read_buffer(target_fbo);
+                    self.read_buffer(mode);
+                }
                 if ver >= (2, 1) {
                     self.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
                 }
@@ -2213,25 +2625,27 @@ pub mod real_gl {
                         clamp(GL_CLAMP_READ_COLOR, GL_FALSE as u32);
                     }
                 }
-                self.pixel_transferi(GL_MAP_COLOR, 0);
-                self.pixel_transferi(GL_MAP_STENCIL, 0);
-                for s in [
-                    GL_RED_SCALE,
-                    GL_GREEN_SCALE,
-                    GL_BLUE_SCALE,
-                    GL_ALPHA_SCALE,
-                    GL_DEPTH_SCALE,
-                ] {
-                    self.pixel_transferf(s, 1.0);
-                }
-                for b in [
-                    GL_RED_BIAS,
-                    GL_GREEN_BIAS,
-                    GL_BLUE_BIAS,
-                    GL_ALPHA_BIAS,
-                    GL_DEPTH_BIAS,
-                ] {
-                    self.pixel_transferf(b, 0.0);
+                if !is_core {
+                    self.pixel_transferi(GL_MAP_COLOR, 0);
+                    self.pixel_transferi(GL_MAP_STENCIL, 0);
+                    for s in [
+                        GL_RED_SCALE,
+                        GL_GREEN_SCALE,
+                        GL_BLUE_SCALE,
+                        GL_ALPHA_SCALE,
+                        GL_DEPTH_SCALE,
+                    ] {
+                        self.pixel_transferf(s, 1.0);
+                    }
+                    for b in [
+                        GL_RED_BIAS,
+                        GL_GREEN_BIAS,
+                        GL_BLUE_BIAS,
+                        GL_ALPHA_BIAS,
+                        GL_DEPTH_BIAS,
+                    ] {
+                        self.pixel_transferf(b, 0.0);
+                    }
                 }
             }
         }
@@ -2239,18 +2653,23 @@ pub mod real_gl {
         fn restore_readback_state(&mut self, state: &ReadbackState) {
             unsafe {
                 let ver = self.gl_version();
-                self.pixel_transferi(GL_MAP_COLOR, state.map_color);
-                self.pixel_transferi(GL_MAP_STENCIL, state.map_stencil);
-                self.pixel_transferf(GL_RED_SCALE, state.red_scale);
-                self.pixel_transferf(GL_GREEN_SCALE, state.green_scale);
-                self.pixel_transferf(GL_BLUE_SCALE, state.blue_scale);
-                self.pixel_transferf(GL_ALPHA_SCALE, state.alpha_scale);
-                self.pixel_transferf(GL_DEPTH_SCALE, state.depth_scale);
-                self.pixel_transferf(GL_RED_BIAS, state.red_bias);
-                self.pixel_transferf(GL_GREEN_BIAS, state.green_bias);
-                self.pixel_transferf(GL_BLUE_BIAS, state.blue_bias);
-                self.pixel_transferf(GL_ALPHA_BIAS, state.alpha_bias);
-                self.pixel_transferf(GL_DEPTH_BIAS, state.depth_bias);
+                let is_core = self.is_core_profile();
+                if !is_core {
+                    if let Some(legacy) = &state.legacy_pixel_transfer {
+                        self.pixel_transferi(GL_MAP_COLOR, legacy.map_color);
+                        self.pixel_transferi(GL_MAP_STENCIL, legacy.map_stencil);
+                        self.pixel_transferf(GL_RED_SCALE, legacy.red_scale);
+                        self.pixel_transferf(GL_GREEN_SCALE, legacy.green_scale);
+                        self.pixel_transferf(GL_BLUE_SCALE, legacy.blue_scale);
+                        self.pixel_transferf(GL_ALPHA_SCALE, legacy.alpha_scale);
+                        self.pixel_transferf(GL_DEPTH_SCALE, legacy.depth_scale);
+                        self.pixel_transferf(GL_RED_BIAS, legacy.red_bias);
+                        self.pixel_transferf(GL_GREEN_BIAS, legacy.green_bias);
+                        self.pixel_transferf(GL_BLUE_BIAS, legacy.blue_bias);
+                        self.pixel_transferf(GL_ALPHA_BIAS, legacy.alpha_bias);
+                        self.pixel_transferf(GL_DEPTH_BIAS, legacy.depth_bias);
+                    }
+                }
                 if ver >= (3, 0) {
                     if let Some(p) = gl_dispatch::resolve_internal(InternalProcId::ClampColor) {
                         let clamp: GlClampColorFn = core::mem::transmute(p.as_ptr());
@@ -2589,31 +3008,10 @@ pub mod real_gl {
             unsafe { self.bind_buffer(GL_QUERY_BUFFER, buffer) }
         }
 
-        fn begin_timestamp_span(&mut self) {
+        fn begin_timestamp_span(&mut self, frame: u64) {
             let qbo = self.supports_query_buffer_object();
-            let poll_result =
-                if let Some((begin_q, end_q)) = self.objects.timestamp_ring.pending_poll() {
-                    let saved = if qbo {
-                        let prev = self.save_query_buffer_binding();
-                        if prev != 0 {
-                            self.set_query_buffer_binding(0);
-                        }
-                        Some(prev)
-                    } else {
-                        None
-                    };
-                    let res = self.poll_timestamp_pair(begin_q, end_q);
-                    if let Some(prev) = saved {
-                        if prev != 0 {
-                            self.set_query_buffer_binding(prev);
-                        }
-                    }
-                    res
-                } else {
-                    None
-                };
             let mut ring = core::mem::take(&mut self.objects.timestamp_ring);
-            ring.begin_span(qbo, poll_result, |slot| unsafe {
+            ring.begin_span(frame, qbo, |slot| unsafe {
                 let gq = gl_dispatch::resolve_internal(InternalProcId::GenQueries)?;
                 let qc = gl_dispatch::resolve_internal(InternalProcId::QueryCounter)?;
                 if self.objects.queries[slot * 2] == 0 {
@@ -2631,13 +3029,42 @@ pub mod real_gl {
 
         fn end_timestamp_span(&mut self) {
             let mut ring = core::mem::take(&mut self.objects.timestamp_ring);
-            ring.end_span(|end_q| unsafe {
+            let became_pending = ring.end_span(|end_q| unsafe {
                 if let Some(qc) = gl_dispatch::resolve_internal(InternalProcId::QueryCounter) {
                     let counter: GlQueryCounterFn = core::mem::transmute(qc.as_ptr());
                     counter(end_q, GL_TIMESTAMP);
                 }
             });
+            if became_pending {
+                add_pending_timings(1);
+            }
             self.objects.timestamp_ring = ring;
+        }
+
+        fn poll_pending_timestamps(&mut self, increment_age: bool) -> Vec<DeferredTimingRecord> {
+            if !self.objects.timestamp_ring.has_pending() {
+                return Vec::new();
+            }
+            let qbo = self.supports_query_buffer_object();
+            let saved = if qbo {
+                let prev = self.save_query_buffer_binding();
+                if prev != 0 {
+                    self.set_query_buffer_binding(0);
+                }
+                Some(prev)
+            } else {
+                None
+            };
+            let mut ring = core::mem::take(&mut self.objects.timestamp_ring);
+            let resolved = ring.poll_pending(increment_age, |b, e| self.poll_timestamp_pair(b, e));
+            self.objects.timestamp_ring = ring;
+            if let Some(prev) = saved {
+                if prev != 0 {
+                    self.set_query_buffer_binding(prev);
+                }
+            }
+            sub_pending_timings(resolved.len());
+            resolved
         }
 
         fn timestamp_summary(&self) -> TimestampSummary {
@@ -2676,11 +3103,14 @@ mod tests {
         samples: i32,
         fbo_complete: bool,
         conditional_active: bool,
+        has_color_attachment: bool,
+        color_component_type: ColorComponentType,
         att_width: i32,
         att_height: i32,
         last_resolve_size: Option<(i32, i32)>,
         last_read_size: Option<(i32, i32)>,
         neutralized_for_fbos: Vec<u32>,
+        neutralized_force_rb: Vec<bool>,
         qbo_supported: bool,
         qbo_binding: u32,
         qbo_ops: Vec<u32>,
@@ -2689,6 +3119,7 @@ mod tests {
         msaa_neutralized: usize,
         msaa_restored: usize,
         msaa_blits: usize,
+        resolve_allocs: usize,
         read_color_calls: usize,
         read_depth_calls: usize,
         color_rgba: Vec<f32>,
@@ -2713,11 +3144,14 @@ mod tests {
                 samples: 0,
                 fbo_complete: true,
                 conditional_active: false,
+                has_color_attachment: true,
+                color_component_type: ColorComponentType::NormalizedOrFloat,
                 att_width: 1920,
                 att_height: 1080,
                 last_resolve_size: None,
                 last_read_size: None,
                 neutralized_for_fbos: Vec::new(),
+                neutralized_force_rb: Vec::new(),
                 qbo_supported: true,
                 qbo_binding: 99,
                 qbo_ops: Vec::new(),
@@ -2726,6 +3160,7 @@ mod tests {
                 msaa_neutralized: 0,
                 msaa_restored: 0,
                 msaa_blits: 0,
+                resolve_allocs: 0,
                 read_color_calls: 0,
                 read_depth_calls: 0,
                 color_rgba: vec![0.2, 0.4, 0.6, 1.0, 4.0, 2.0, 1.5, 1.0],
@@ -2757,7 +3192,20 @@ mod tests {
         fn query_color_encoding(&mut self, _fbo: u32) -> u32 {
             0x8C40
         }
+        fn query_color_component_type(&mut self, _fbo: u32) -> ColorComponentType {
+            self.color_component_type
+        }
         fn query_attachment(&mut self, fbo: u32, attachment: u32) -> AttachmentInfo {
+            if attachment == GL_COLOR_ATTACHMENT0 && !self.has_color_attachment {
+                return AttachmentInfo {
+                    object_type: AttachmentObjectType::None,
+                    name: 0,
+                    width: 0,
+                    height: 0,
+                    internal_format: 0,
+                    samples: 0,
+                };
+            }
             AttachmentInfo {
                 object_type: if attachment == GL_COLOR_ATTACHMENT0 {
                     AttachmentObjectType::Texture2D
@@ -2774,8 +3222,9 @@ mod tests {
         fn save_readback_state(&mut self) -> ReadbackState {
             ReadbackState::default()
         }
-        fn neutralize_readback_state(&mut self, target_fbo: u32) {
+        fn neutralize_readback_state(&mut self, target_fbo: u32, force_read_buffer: bool) {
             self.neutralized_for_fbos.push(target_fbo);
+            self.neutralized_force_rb.push(force_read_buffer);
             self.readback_neutralized += 1;
         }
         fn restore_readback_state(&mut self, _state: &ReadbackState) {
@@ -2791,6 +3240,7 @@ mod tests {
             self.msaa_restored += 1;
         }
         fn ensure_msaa_resolve_target(&mut self, w: i32, h: i32, _fmt: u32) -> u32 {
+            self.resolve_allocs += 1;
             self.last_resolve_size = Some((w, h));
             55
         }
@@ -2822,32 +3272,10 @@ mod tests {
             self.qbo_ops.push(buffer);
             self.qbo_binding = buffer;
         }
-        fn begin_timestamp_span(&mut self) {
+        fn begin_timestamp_span(&mut self, frame: u64) {
             let qbo = self.qbo_supported;
-            let poll_result = if self.ring.pending_poll().is_some() {
-                let prev = if qbo {
-                    let p = self.qbo_binding;
-                    if p != 0 {
-                        self.qbo_ops.push(0);
-                        self.qbo_binding = 0;
-                    }
-                    Some(p)
-                } else {
-                    None
-                };
-                let res = self.poll_ready.then_some(123_456);
-                if let Some(p) = prev {
-                    if p != 0 {
-                        self.qbo_ops.push(p);
-                        self.qbo_binding = p;
-                    }
-                }
-                res
-            } else {
-                None
-            };
             let next_id = &mut self.next_query_id;
-            self.ring.begin_span(qbo, poll_result, |_slot| {
+            self.ring.begin_span(frame, qbo, |_slot| {
                 let b = *next_id;
                 *next_id += 2;
                 Some((b, b + 1))
@@ -2855,6 +3283,33 @@ mod tests {
         }
         fn end_timestamp_span(&mut self) {
             self.ring.end_span(|_end_q| {});
+        }
+        fn poll_pending_timestamps(&mut self, increment_age: bool) -> Vec<DeferredTimingRecord> {
+            if !self.ring.has_pending() {
+                return Vec::new();
+            }
+            let qbo = self.qbo_supported;
+            let saved = if qbo {
+                let p = self.qbo_binding;
+                if p != 0 {
+                    self.qbo_ops.push(0);
+                    self.qbo_binding = 0;
+                }
+                Some(p)
+            } else {
+                None
+            };
+            let poll_ready = self.poll_ready;
+            let out = self
+                .ring
+                .poll_pending(increment_age, |_b, _e| poll_ready.then_some(123_456));
+            if let Some(p) = saved {
+                if p != 0 {
+                    self.qbo_ops.push(p);
+                    self.qbo_binding = p;
+                }
+            }
+            out
         }
         fn timestamp_summary(&self) -> TimestampSummary {
             self.ring.summary()
@@ -2869,8 +3324,12 @@ mod tests {
             hglrc: 0x10,
             hwnd: 0x20,
         };
-        let other = PresentScope {
+        let other_ctx = PresentScope {
             hglrc: 0x99,
+            hwnd: 0x20,
+        };
+        let other_wnd = PresentScope {
+            hglrc: 0x10,
             hwnd: 0x88,
         };
 
@@ -2878,7 +3337,6 @@ mod tests {
         tracer.on_present_swap(
             primary,
             true,
-            1,
             1920,
             1080,
             true,
@@ -2889,11 +3347,10 @@ mod tests {
         );
         assert_eq!(tracer.state(), TracerState::Idle);
 
-        // Release and press while foreground -> arms on swap 3, captures on swap 4.
+        // Release and press while foreground -> arms on swap 3, captures frame 4.
         tracer.on_present_swap(
             primary,
             true,
-            2,
             1920,
             1080,
             false,
@@ -2905,7 +3362,6 @@ mod tests {
         tracer.on_present_swap(
             primary,
             true,
-            3,
             1920,
             1080,
             true,
@@ -2916,11 +3372,16 @@ mod tests {
         );
         assert_eq!(tracer.state(), TracerState::Capturing);
 
-        // Foreign (hglrc, hwnd) present must NOT finalize or reset the trace.
-        let foreign = tracer.on_present_swap(
-            other,
+        // A3: reject foreign context on same window AND same context on foreign window.
+        assert!(tracer.is_capturing_for(Some(primary)));
+        assert!(!tracer.is_capturing_for(Some(other_ctx)));
+        assert!(!tracer.is_capturing_for(Some(other_wnd)));
+        assert!(!tracer.is_capturing_for(None));
+
+        // Foreign present must NOT finalize or reset the trace.
+        let (foreign, _) = tracer.on_present_swap(
+            other_ctx,
             true,
-            1,
             800,
             600,
             false,
@@ -2932,20 +3393,18 @@ mod tests {
         assert!(foreign.is_none());
         assert_eq!(tracer.state(), TracerState::Capturing);
 
-        let completed = tracer
-            .on_present_swap(
-                primary,
-                true,
-                4,
-                3840,
-                2160,
-                true,
-                true,
-                0,
-                &mut backend,
-                CoverageReport::default(),
-            )
-            .expect("primary swap completes capture");
+        let (completed, _) = tracer.on_present_swap(
+            primary,
+            true,
+            3840,
+            2160,
+            true,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        let completed = completed.expect("primary swap completes capture");
         assert_eq!(completed.frame, 4);
         assert_eq!(completed.window_width, 3840);
         assert_eq!(completed.window_height, 2160);
@@ -3111,35 +3570,220 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_ring_gates_query_buffer_binding_and_tracks_misses() {
+    fn a1_a6_integer_and_depth_only_targets_skip_color_readback_and_resolve() {
+        let mut tracer = FrameTracer::default();
         let mut backend = MockGlBackend {
-            qbo_supported: true,
-            poll_ready: true,
+            att_width: 64,
+            att_height: 64,
             ..Default::default()
         };
-        for _ in 0..(TIMESTAMP_RING_DEPTH + 2) {
-            backend.begin_timestamp_span();
-            backend.end_timestamp_span();
-        }
-        let s = backend.timestamp_summary();
-        assert_eq!(s.completed_samples, 2);
-        assert_eq!(s.missed_samples, 0);
-        assert_eq!(s.last_duration_ns, Some(123_456));
-        assert!(backend.qbo_ops.contains(&0));
-        assert!(backend.qbo_ops.contains(&99));
+        tracer.begin_capture(1, &mut backend);
 
-        // When GL_ARB_query_buffer_object is absent, never touch GL_QUERY_BUFFER_BINDING.
-        let mut legacy = MockGlBackend {
-            qbo_supported: false,
+        // Single-sample integer color attachment: skips color readback cleanly.
+        backend.color_component_type = ColorComponentType::Integer;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 2, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+        assert_eq!(backend.read_color_calls, 0);
+        assert_eq!(backend.neutralized_force_rb, vec![false]);
+        assert_eq!(
+            tracer.samples[0].note,
+            Some("skipped_integer_color_attachment")
+        );
+        assert!(tracer.samples[0].color_stats.is_none());
+
+        // MSAA integer color attachment: skips resolve completely.
+        backend.sample_buffers = 1;
+        backend.samples = 4;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 3, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+        assert_eq!(backend.resolve_allocs, 0);
+        assert_eq!(backend.msaa_blits, 0);
+        assert_eq!(
+            tracer.samples[1].note,
+            Some("skipped_integer_color_attachment")
+        );
+
+        // Colored MSAA target followed by depth-only MSAA target of the SAME size (64x64).
+        backend.color_component_type = ColorComponentType::NormalizedOrFloat;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 4, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+        assert_eq!(backend.msaa_blits, 1);
+        assert!(tracer.samples[2].color_stats.is_some());
+
+        backend.has_color_attachment = false;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 5, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_clear(GL_DEPTH_BUFFER_BIT, &mut backend);
+        assert_eq!(backend.msaa_blits, 1, "depth-only MSAA must not blit");
+        assert_eq!(backend.read_color_calls, 1, "depth-only MSAA must not read");
+        assert!(tracer.samples[3].color_stats.is_none());
+        assert!(tracer.samples[3].depth_stats.is_none());
+        assert_eq!(
+            tracer.samples[3].note,
+            Some("msaa_no_color_attachment; msaa_depth_unavailable")
+        );
+    }
+
+    #[test]
+    fn a2_readback_state_omits_legacy_transfer_by_default() {
+        let rb = ReadbackState::default();
+        assert!(rb.legacy_pixel_transfer.is_none());
+        assert!(LegacyPixelTransferState::default().red_scale == 1.0);
+    }
+
+    #[test]
+    fn a4_scoped_frame_counter_ignores_foreign_presents() {
+        let scope_a = PresentScope {
+            hglrc: 0xA,
+            hwnd: 0x1,
+        };
+        let scope_b = PresentScope {
+            hglrc: 0xB,
+            hwnd: 0x1,
+        };
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+
+        // A -> B -> A -> A with trace_on_frame = 3 MUST capture A's 3rd frame!
+        assert!(tracer
+            .on_present_swap(
+                scope_a,
+                true,
+                800,
+                600,
+                false,
+                false,
+                3,
+                &mut backend,
+                CoverageReport::default(),
+            )
+            .0
+            .is_none());
+        assert_eq!(tracer.scoped_frame_count(), 1);
+        assert!(tracer
+            .on_present_swap(
+                scope_b,
+                true,
+                800,
+                600,
+                false,
+                false,
+                3,
+                &mut backend,
+                CoverageReport::default(),
+            )
+            .0
+            .is_none());
+        assert_eq!(tracer.scoped_frame_count(), 1);
+        assert!(tracer
+            .on_present_swap(
+                scope_a,
+                true,
+                800,
+                600,
+                false,
+                false,
+                3,
+                &mut backend,
+                CoverageReport::default(),
+            )
+            .0
+            .is_none());
+        assert_eq!(tracer.scoped_frame_count(), 2);
+        assert_eq!(tracer.state(), TracerState::Capturing);
+        let done = tracer
+            .on_present_swap(
+                scope_a,
+                true,
+                800,
+                600,
+                false,
+                false,
+                3,
+                &mut backend,
+                CoverageReport::default(),
+            )
+            .0
+            .expect("A's 3rd frame completes capture");
+        assert_eq!(done.frame, 3);
+        assert_eq!(tracer.scoped_frame_count(), 3);
+    }
+
+    #[test]
+    fn a7_timestamp_ring_defers_pending_slots_times_out_and_drains() {
+        let mut backend = MockGlBackend {
+            qbo_supported: true,
             poll_ready: false,
             ..Default::default()
         };
-        for _ in 0..(TIMESTAMP_RING_DEPTH + 1) {
-            legacy.begin_timestamp_span();
-            legacy.end_timestamp_span();
+        backend.begin_timestamp_span(2);
+        backend.end_timestamp_span();
+        assert!(backend.ring.has_pending());
+        assert_eq!(backend.poll_pending_timestamps(true).len(), 0);
+        assert!(backend.qbo_ops.contains(&0));
+        assert!(backend.qbo_ops.contains(&99));
+
+        // Still pending slot must NOT be overwritten; resolves once ready.
+        backend.poll_ready = true;
+        let resolved = backend.poll_pending_timestamps(true);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].frame, 2);
+        assert_eq!(resolved[0].duration_ns, Some(123_456));
+        assert_eq!(resolved[0].status, "ready");
+        assert!(!backend.ring.has_pending());
+
+        // Timeout after MAX_PENDING_TIMESTAMP_AGE presents.
+        let mut ring = TimestampRing::new();
+        ring.begin_span(5, false, |_| Some((1, 2)));
+        assert!(ring.end_span(|_| {}));
+        let mut out = Vec::new();
+        for _ in 0..MAX_PENDING_TIMESTAMP_AGE {
+            out.extend(ring.poll_pending(true, |_, _| None));
         }
-        assert!(legacy.qbo_ops.is_empty());
-        assert_eq!(legacy.timestamp_summary().missed_samples, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame, 5);
+        assert_eq!(out[0].duration_ns, None);
+        assert_eq!(out[0].status, "timeout_unavailable");
+
+        // Teardown drains unresolved pending slots cleanly.
+        let mut td_ring = TimestampRing::new();
+        td_ring.begin_span(9, false, |_| Some((3, 4)));
+        assert!(td_ring.end_span(|_| {}));
+        let (drained, pending_cnt) = td_ring.drain_for_teardown(None);
+        assert_eq!(pending_cnt, 1);
+        assert_eq!(drained[0].frame, 9);
+        assert_eq!(drained[0].status, "context_deleted_unavailable");
     }
 
     #[test]
@@ -3156,7 +3800,6 @@ mod tests {
             .on_present_swap(
                 scope,
                 true,
-                1,
                 800,
                 600,
                 false,
@@ -3165,6 +3808,7 @@ mod tests {
                 &mut b1,
                 CoverageReport::default(),
             )
+            .0
             .expect("trace_on_frame=1 completes at swap 1");
         assert_eq!(done1.frame, 1);
         assert!(t1.is_trace_on_frame_fired());
@@ -3177,7 +3821,6 @@ mod tests {
             .on_present_swap(
                 scope,
                 true,
-                1,
                 800,
                 600,
                 false,
@@ -3186,6 +3829,7 @@ mod tests {
                 &mut b2,
                 CoverageReport::default(),
             )
+            .0
             .is_none());
         assert_eq!(t2.state(), TracerState::Capturing);
         t2.on_draw(
@@ -3202,7 +3846,6 @@ mod tests {
             .on_present_swap(
                 scope,
                 true,
-                2,
                 800,
                 600,
                 false,
@@ -3211,59 +3854,11 @@ mod tests {
                 &mut b2,
                 CoverageReport::default(),
             )
+            .0
             .expect("trace_on_frame=2 completes at swap 2");
         assert_eq!(done2.frame, 2);
         assert_eq!(done2.samples.len(), 1);
         assert_eq!(b2.read_color_calls, 1);
-
-        // N = 3: stays Idle at swap 1, begins at swap 2, finalizes at swap 3 as frame 3.
-        let mut t3 = FrameTracer::default();
-        let mut b3 = MockGlBackend::default();
-        assert!(t3
-            .on_present_swap(
-                scope,
-                true,
-                1,
-                800,
-                600,
-                false,
-                false,
-                3,
-                &mut b3,
-                CoverageReport::default(),
-            )
-            .is_none());
-        assert_eq!(t3.state(), TracerState::Idle);
-        assert!(t3
-            .on_present_swap(
-                scope,
-                true,
-                2,
-                800,
-                600,
-                false,
-                false,
-                3,
-                &mut b3,
-                CoverageReport::default(),
-            )
-            .is_none());
-        assert_eq!(t3.state(), TracerState::Capturing);
-        let done3 = t3
-            .on_present_swap(
-                scope,
-                true,
-                3,
-                800,
-                600,
-                false,
-                false,
-                3,
-                &mut b3,
-                CoverageReport::default(),
-            )
-            .expect("trace_on_frame=3 completes at swap 3");
-        assert_eq!(done3.frame, 3);
     }
 
     #[test]
@@ -3290,7 +3885,6 @@ mod tests {
         tracer.on_present_swap(
             old_scope,
             true,
-            1,
             3840,
             2160,
             false,
@@ -3331,17 +3925,17 @@ mod tests {
         assert_eq!(backend.last_read_size, Some((1920, 1080)));
         assert_eq!(backend.neutralized_for_fbos, vec![55]);
 
-        // Destroying tracked context aborts capture and clears PresentScope.
+        // Destroying tracked context aborts capture, clears PresentScope, and resets frame count.
         assert!(tracer.on_context_deleted(old_scope.hglrc));
         assert_eq!(tracer.state(), TracerState::Idle);
         assert_eq!(tracer.scope(), None);
+        assert_eq!(tracer.scoped_frame_count(), 0);
         assert!(!tracer.on_context_deleted(old_scope.hglrc));
 
         // Subsequent (new_hglrc, new_hwnd) can now capture cleanly.
         tracer.on_present_swap(
             new_scope,
             true,
-            1,
             1920,
             1080,
             false,

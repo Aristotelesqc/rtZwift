@@ -367,7 +367,28 @@ mod platform {
         resolve_typed_for_call(index)
     }
 
-    /// Runs active proxy tracing work only when `HOT_HOOK_MASK != 0`.
+    /// Resolves the calling thread's active `(hglrc, hwnd)` pair.
+    fn current_present_scope() -> Option<PresentScope> {
+        let hglrc = gl_dispatch::real_current_hglrc();
+        if hglrc == 0 {
+            return None;
+        }
+        let hdc = gl_dispatch::real_current_dc();
+        if hdc.is_null() {
+            return None;
+        }
+        let hwnd = unsafe { WindowFromDC(hdc) };
+        if hwnd.is_null() {
+            return None;
+        }
+        Some(PresentScope {
+            hglrc,
+            hwnd: hwnd as usize,
+        })
+    }
+
+    /// Runs active proxy tracing work only when `HOT_HOOK_MASK != 0` and the
+    /// calling thread's active `(hglrc, hwnd)` matches the capturing scope.
     /// Never acquires `LastErrorGuard` on the warm idle fast path.
     #[inline]
     fn run_active_trace<F: FnOnce(&mut FrameTracer)>(f: F) {
@@ -376,8 +397,11 @@ mod platform {
         }
         let _err = LastErrorGuard::capture();
         let res = catch_unwind(AssertUnwindSafe(|| {
+            let Some(active_scope) = current_present_scope() else {
+                return;
+            };
             if let Ok(mut guard) = tracer().lock() {
-                if guard.is_capturing() {
+                if guard.is_capturing_for(Some(active_scope)) {
                     f(&mut guard);
                 }
             }
@@ -394,8 +418,10 @@ mod platform {
         }
         let _err = LastErrorGuard::capture();
         let res = catch_unwind(AssertUnwindSafe(|| {
-            let Some((_, table)) = gl_dispatch::current_table(gl_dispatch::real_current_hglrc)
-            else {
+            let Some(active_scope) = current_present_scope() else {
+                return;
+            };
+            let Some((_, table)) = gl_dispatch::current_table(|| active_scope.hglrc) else {
                 return;
             };
             let Ok(mut objs) = table.proxy_objects.lock() else {
@@ -406,7 +432,7 @@ mod platform {
                 conditional_render_active: &table.conditional_render_active,
             };
             if let Ok(mut guard) = tracer().lock() {
-                if guard.is_capturing() {
+                if guard.is_capturing_for(Some(active_scope)) {
                     f(&mut guard, &mut backend);
                 }
             }
@@ -553,13 +579,16 @@ mod platform {
                     );
                 }
 
-                // One-shot frame tracer trigger & finalization.
-                // Skip ALL Win32 window, GL, and mutex work while Idle with no active trigger.
+                // One-shot frame tracer trigger, finalization, and deferred timing polling.
+                // Skip ALL Win32 window, GL, and mutex work while Idle with no active work.
                 let hotkey_vk = loaded.config.trace_hotkey_vk();
                 let needs_frame_trigger = loaded.config.trace_on_frame >= 1
                     && !TRACE_ON_FRAME_DONE.load(Ordering::Relaxed);
-                let tracer_needed =
-                    hot_hook_mask() != 0 || hotkey_vk.is_some() || needs_frame_trigger;
+                let has_pending_timings = crate::tracer::pending_timings_count() > 0;
+                let tracer_needed = hot_hook_mask() != 0
+                    || hotkey_vk.is_some()
+                    || needs_frame_trigger
+                    || has_pending_timings;
 
                 if tracer_needed
                     && current_hglrc != 0
@@ -580,8 +609,12 @@ mod platform {
                     let is_foreground = !hwnd.is_null() && GetForegroundWindow() == hwnd;
                     let hotkey_down = hotkey_vk
                         .is_some_and(|vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0);
+                    let present_scope = PresentScope {
+                        hglrc: current_hglrc,
+                        hwnd: hwnd as usize,
+                    };
 
-                    let maybe_completed = (|| {
+                    let maybe_out = (|| {
                         let (_, table) = gl_dispatch::current_table(|| current_hglrc)?;
                         let mut objs = table.proxy_objects.lock().ok()?;
                         let mut backend = RealGlBackend {
@@ -600,13 +633,9 @@ mod platform {
                         } else {
                             CoverageReport::default()
                         };
-                        let done = t.on_present_swap(
-                            PresentScope {
-                                hglrc: current_hglrc,
-                                hwnd: hwnd as usize,
-                            },
+                        let (done, mut deferred) = t.on_present_swap(
+                            present_scope,
                             res != 0,
-                            frame,
                             win_w,
                             win_h,
                             hotkey_down,
@@ -615,6 +644,9 @@ mod platform {
                             &mut backend,
                             coverage,
                         );
+                        if done.is_none() && has_pending_timings {
+                            deferred.extend(t.poll_deferred_timings(present_scope, &mut backend));
+                        }
                         set_tracing_mask(t.is_capturing());
                         if loaded.config.trace_on_frame >= 1
                             && t.is_trace_on_frame_fired()
@@ -622,11 +654,16 @@ mod platform {
                         {
                             TRACE_ON_FRAME_DONE.store(true, Ordering::Relaxed);
                         }
-                        done
+                        Some((done, deferred))
                     })();
 
-                    if let Some(completed) = maybe_completed {
-                        let _ = trace_writer::submit_trace(completed);
+                    if let Some((maybe_completed, deferred)) = maybe_out {
+                        if let Some(completed) = maybe_completed {
+                            let _ = trace_writer::submit_trace(completed);
+                        }
+                        for rec in deferred {
+                            let _ = trace_writer::submit_deferred_timing(rec);
+                        }
                     }
                 }
             },
@@ -803,6 +840,7 @@ mod platform {
             let _incoming = LastErrorGuard::capture();
             gl_dispatch::real_current_hglrc()
         };
+        let existing_table = gl_dispatch::registry().get(hglrc as usize);
         let mut real_error: Option<LastErrorGuard> = None;
         let result = gl_dispatch::execute_delete_context(
             hglrc as usize,
@@ -813,7 +851,10 @@ mod platform {
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     if let Ok(mut objs) = table.proxy_objects.lock() {
                         let objs_ref: &mut ProxyGlObjects = &mut objs;
-                        objs_ref.delete_all_current();
+                        let drained = objs_ref.delete_all_current();
+                        for rec in drained {
+                            let _ = trace_writer::submit_deferred_timing(rec);
+                        }
                     }
                 }));
                 if res.is_err() {
@@ -840,6 +881,16 @@ mod platform {
                 || result,
                 logging::ensure_startup_logged,
                 |id| {
+                    if id != current {
+                        if let Some(ref table) = existing_table {
+                            if let Ok(mut objs) = table.proxy_objects.lock() {
+                                let drained = objs.drain_pending_cpu_only();
+                                for rec in drained {
+                                    let _ = trace_writer::submit_deferred_timing(rec);
+                                }
+                            }
+                        }
+                    }
                     if let Ok(mut guard) = tracker().lock() {
                         guard.evict(id);
                     }

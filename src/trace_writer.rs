@@ -5,8 +5,9 @@
 //! and [`crate::logging::scrub_pii`] scrubbing happen off the render thread,
 //! independent of the 256-line `rtzwift.log` queue.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,20 @@ use std::thread::JoinHandle;
 use crate::logging::{log_candidates, scrub_pii, ScrubContext};
 use crate::tracer::CompletedTrace;
 
-const TRACE_CHANNEL_CAPACITY: usize = 4;
+const TRACE_CHANNEL_CAPACITY: usize = 8;
+
+/// Lightweight deferred GPU timestamp record appended to an existing frame trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredTimingRecord {
+    pub frame: u64,
+    pub duration_ns: Option<u64>,
+    pub status: &'static str,
+}
+
+enum TraceMessage {
+    Full(Box<CompletedTrace>),
+    DeferredTiming(DeferredTimingRecord),
+}
 
 fn trace_candidates(dll_dir: Option<PathBuf>, filename: &str) -> Vec<(PathBuf, bool)> {
     log_candidates(dll_dir)
@@ -34,7 +48,7 @@ fn trace_candidates(dll_dir: Option<PathBuf>, filename: &str) -> Vec<(PathBuf, b
         .collect()
 }
 
-fn open_trace_file(candidates: Vec<(PathBuf, bool)>) -> Option<File> {
+fn open_trace_file_with_path(candidates: Vec<(PathBuf, bool)>) -> Option<(File, PathBuf)> {
     for (path, create_parent) in candidates {
         if create_parent {
             if let Some(parent) = path.parent() {
@@ -44,10 +58,47 @@ fn open_trace_file(candidates: Vec<(PathBuf, bool)>) -> Option<File> {
             }
         }
         if let Ok(file) = File::create(&path) {
-            return Some(file);
+            return Some((file, path));
         }
     }
     None
+}
+
+fn append_deferred_timing(
+    paths: &HashMap<u64, PathBuf>,
+    dll_dir: Option<PathBuf>,
+    rec: &DeferredTimingRecord,
+    scrub: &ScrubContext,
+) {
+    let line = scrub_pii(
+        &format!(
+            "\n[deferred_timing] frame={} last_duration_ns={:?} status={}\n",
+            rec.frame, rec.duration_ns, rec.status
+        ),
+        scrub,
+    );
+    if let Some(path) = paths.get(&rec.frame) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.flush();
+            return;
+        }
+    }
+    let filename = format!("rtzwift-frame-trace-f{}.txt", rec.frame);
+    for (path, create_parent) in trace_candidates(dll_dir, &filename) {
+        if create_parent {
+            if let Some(parent) = path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.flush();
+            return;
+        }
+    }
 }
 
 /// Formats a completed binary frame trace into PII-scrubbed text lines.
@@ -175,7 +226,7 @@ pub fn format_trace(trace: &CompletedTrace, scrub: &ScrubContext) -> String {
 
 /// Dedicated background writer for completed binary frame traces.
 pub struct TraceWriter {
-    tx: Option<SyncSender<CompletedTrace>>,
+    tx: Option<SyncSender<TraceMessage>>,
     alive: Arc<AtomicBool>,
     #[cfg(test)]
     worker: Option<JoinHandle<()>>,
@@ -184,23 +235,32 @@ pub struct TraceWriter {
 impl TraceWriter {
     /// Creates a trace writer targeting `dir_candidates` (with `create_parent` flag).
     pub fn new_with_dirs(dir_candidates: Option<PathBuf>, scrub: ScrubContext) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<CompletedTrace>(TRACE_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<TraceMessage>(TRACE_CHANNEL_CAPACITY);
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
 
         let worker = thread::Builder::new()
             .name("rtzwift-trace".to_owned())
             .spawn(move || {
-                while let Ok(trace) = rx.recv() {
-                    let filename = format!("rtzwift-frame-trace-f{}.txt", trace.frame);
-                    let candidates = trace_candidates(dir_candidates.clone(), &filename);
-                    let Some(file) = open_trace_file(candidates) else {
-                        continue;
-                    };
-                    let formatted = format_trace(&trace, &scrub);
-                    let mut writer = BufWriter::new(file);
-                    let _ = writer.write_all(formatted.as_bytes());
-                    let _ = writer.flush();
+                let mut paths: HashMap<u64, PathBuf> = HashMap::new();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        TraceMessage::Full(trace) => {
+                            let filename = format!("rtzwift-frame-trace-f{}.txt", trace.frame);
+                            let candidates = trace_candidates(dir_candidates.clone(), &filename);
+                            let Some((file, path)) = open_trace_file_with_path(candidates) else {
+                                continue;
+                            };
+                            let formatted = format_trace(&trace, &scrub);
+                            let mut writer = BufWriter::new(file);
+                            let _ = writer.write_all(formatted.as_bytes());
+                            let _ = writer.flush();
+                            paths.insert(trace.frame, path);
+                        }
+                        TraceMessage::DeferredTiming(rec) => {
+                            append_deferred_timing(&paths, dir_candidates.clone(), &rec, &scrub);
+                        }
+                    }
                 }
                 worker_alive.store(false, Ordering::Release);
             })
@@ -222,23 +282,48 @@ impl TraceWriter {
     /// Creates a writer writing directly to `out_dir` (for tests).
     #[cfg(test)]
     pub fn new_for_dir(out_dir: PathBuf, scrub: ScrubContext) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<CompletedTrace>(TRACE_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<TraceMessage>(TRACE_CHANNEL_CAPACITY);
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
 
         let worker = thread::Builder::new()
             .name("rtzwift-trace-test".to_owned())
             .spawn(move || {
-                while let Ok(trace) = rx.recv() {
-                    let filename = format!("rtzwift-frame-trace-f{}.txt", trace.frame);
-                    let path = out_dir.join(filename);
-                    let Ok(file) = File::create(&path) else {
-                        continue;
-                    };
-                    let formatted = format_trace(&trace, &scrub);
-                    let mut writer = BufWriter::new(file);
-                    let _ = writer.write_all(formatted.as_bytes());
-                    let _ = writer.flush();
+                let mut paths: HashMap<u64, PathBuf> = HashMap::new();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        TraceMessage::Full(trace) => {
+                            let filename = format!("rtzwift-frame-trace-f{}.txt", trace.frame);
+                            let path = out_dir.join(filename);
+                            let Ok(file) = File::create(&path) else {
+                                continue;
+                            };
+                            let formatted = format_trace(&trace, &scrub);
+                            let mut writer = BufWriter::new(file);
+                            let _ = writer.write_all(formatted.as_bytes());
+                            let _ = writer.flush();
+                            paths.insert(trace.frame, path);
+                        }
+                        TraceMessage::DeferredTiming(rec) => {
+                            let line = scrub_pii(
+                                &format!(
+                                    "\n[deferred_timing] frame={} last_duration_ns={:?} status={}\n",
+                                    rec.frame, rec.duration_ns, rec.status
+                                ),
+                                &scrub,
+                            );
+                            let path = paths
+                                .get(&rec.frame)
+                                .cloned()
+                                .unwrap_or_else(|| out_dir.join(format!("rtzwift-frame-trace-f{}.txt", rec.frame)));
+                            if let Ok(mut file) =
+                                OpenOptions::new().create(true).append(true).open(&path)
+                            {
+                                let _ = file.write_all(line.as_bytes());
+                                let _ = file.flush();
+                            }
+                        }
+                    }
                 }
                 worker_alive.store(false, Ordering::Release);
             })
@@ -257,15 +342,14 @@ impl TraceWriter {
         }
     }
 
-    /// Queues a completed trace in one non-blocking message.
-    pub fn submit(&self, trace: CompletedTrace) -> bool {
+    fn send(&self, msg: TraceMessage) -> bool {
         if !self.alive.load(Ordering::Acquire) {
             return false;
         }
         let Some(tx) = &self.tx else {
             return false;
         };
-        match tx.try_send(trace) {
+        match tx.try_send(msg) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => false,
             Err(TrySendError::Disconnected(_)) => {
@@ -273,6 +357,16 @@ impl TraceWriter {
                 false
             }
         }
+    }
+
+    /// Queues a completed trace in one non-blocking message.
+    pub fn submit(&self, trace: CompletedTrace) -> bool {
+        self.send(TraceMessage::Full(Box::new(trace)))
+    }
+
+    /// Queues a deferred GPU timing record to append to its frame trace file.
+    pub fn submit_deferred_timing(&self, rec: DeferredTimingRecord) -> bool {
+        self.send(TraceMessage::DeferredTiming(rec))
     }
 
     /// Flushes remaining queued traces and joins the worker thread (for tests).
@@ -287,9 +381,8 @@ impl TraceWriter {
 
 static GLOBAL_TRACE_WRITER: OnceLock<Option<TraceWriter>> = OnceLock::new();
 
-/// Submits a completed binary frame trace to the dedicated background writer.
-pub fn submit_trace(trace: CompletedTrace) -> bool {
-    let writer = GLOBAL_TRACE_WRITER.get_or_init(|| {
+fn global_writer() -> &'static Option<TraceWriter> {
+    GLOBAL_TRACE_WRITER.get_or_init(|| {
         if !crate::system_gl::pin_self_module() {
             return None;
         }
@@ -297,9 +390,21 @@ pub fn submit_trace(trace: CompletedTrace) -> bool {
             crate::system_gl::dll_directory(),
             ScrubContext::from_env(),
         ))
-    });
-    match writer {
+    })
+}
+
+/// Submits a completed binary frame trace to the dedicated background writer.
+pub fn submit_trace(trace: CompletedTrace) -> bool {
+    match global_writer() {
         Some(w) => w.submit(trace),
+        None => false,
+    }
+}
+
+/// Submits a deferred GPU timing record for appending to its frame trace file.
+pub fn submit_deferred_timing(rec: DeferredTimingRecord) -> bool {
+    match global_writer() {
+        Some(w) => w.submit_deferred_timing(rec),
         None => false,
     }
 }
@@ -365,6 +470,11 @@ mod tests {
 
         let writer = TraceWriter::new_for_dir(dir.clone(), scrub);
         assert!(writer.submit(trace));
+        assert!(writer.submit_deferred_timing(DeferredTimingRecord {
+            frame: 7,
+            duration_ns: Some(432_100),
+            status: "ready",
+        }));
         writer.shutdown();
 
         let path = dir.join("rtzwift-frame-trace-f7.txt");
@@ -373,6 +483,9 @@ mod tests {
 
         assert!(text.contains("frame=7"));
         assert!(text.contains("completed_samples=3 missed_samples=1"));
+        assert!(
+            text.contains("[deferred_timing] frame=7 last_duration_ns=Some(432100) status=ready")
+        );
         assert!(text.contains("unhooked_gl11=glFogf"));
         assert!(text.contains("unwrapped_wgl_proc=glCustomExt"));
         assert!(!text.contains("AliceRider"));
