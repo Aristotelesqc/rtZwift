@@ -18,6 +18,14 @@ Repository rules for humans and coding agents working on `rtZwift`.
 - **When two or more behaviors are good, offer them as a setting** in `config.toml`: make the most conservative behavior the default (acts least, preserves compatibility, easiest to undo) and expose the alternative as a documented option.
 - Never make safety, kill-switch, state-restoration, or fail-safe passthrough behavior optional.
 
+## Hybrid development and validation
+
+Remote, asynchronous development is a permanent project requirement. Prefer workflows that let contributors and agents build, run, diagnose and verify changes without physical access to the development PC. Control and evidence must remain useful without an interactive GUI; make results concise, reproducible, machine-readable where appropriate, and safe to inspect remotely.
+
+Build the smallest useful validation tools alongside the rendering work. Use the real proxy and shader implementations in deterministic hosts where possible, and distinguish synthetic evidence, native non-riding Zwift validation and human-led qualification. Do not make complete automation a prerequisite for every feature, and never bypass Windows session security or Zwift's supported startup and account flows.
+
+Follow [docs/agents/hybrid-development.md](docs/agents/hybrid-development.md) for the development model, evidence boundaries and remote-work safeguards.
+
 ## Architecture decisions (ADRs)
 
 Record significant architectural choices (for example: FBO/pre-HUD detection predicates, MSAA depth resolve strategy, shader pass layout, unsafe FFI boundaries) under [docs/adr/](docs/adr/README.md) as numbered ADRs (`0001-<topic>.md`).
