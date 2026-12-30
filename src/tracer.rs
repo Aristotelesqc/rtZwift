@@ -24,13 +24,16 @@ use std::collections::HashSet;
 
 use crate::trace_writer::DeferredTimingRecord;
 
-pub const TRACE_EVENT_CAPACITY: usize = 4096;
+pub const TRACE_EVENT_CAPACITY: usize = 32_768;
 pub const COLLAPSE_THRESHOLD_NUM: usize = 3;
 pub const COLLAPSE_THRESHOLD_DEN: usize = 4;
 pub const TIMESTAMP_RING_DEPTH: usize = 4;
 pub const MAX_PENDING_TIMESTAMP_AGE: u32 = 64;
 pub const MAX_SAMPLES_PER_TRACE: usize = 16;
 pub const MAX_PROGRAMS_PER_TRACE: usize = 16;
+pub const MAX_DEBUG_STRINGS: usize = 256;
+pub const MAX_DEBUG_STRING_LEN: usize = 128;
+pub const MAX_UNIFORM_BLOCKS_PER_PROGRAM: i32 = 32;
 
 /// Global count of unresolved deferred `GL_TIMESTAMP` pairs across all contexts.
 /// Keeps `Idle` swaps zero-cost when `0`.
@@ -74,13 +77,14 @@ pub const GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: u32 = 0x8211;
 pub const GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL: u32 = 0x8CD2;
 pub const GL_CONTEXT_PROFILE_MASK: u32 = 0x9126;
 pub const GL_CONTEXT_CORE_PROFILE_BIT: i32 = 0x0000_0001;
+pub const GL_CONTEXT_FLAGS: u32 = 0x821E;
+pub const GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT: i32 = 0x0000_0001;
+pub const GL_LIST_INDEX: u32 = 0x0B33;
 pub const GL_RGBA: u32 = 0x1908;
 pub const GL_DEPTH_COMPONENT: u32 = 0x1902;
 pub const GL_RGBA16F: u32 = 0x881A;
 pub const GL_TEXTURE_2D: u32 = 0x0DE1;
 pub const GL_TEXTURE_2D_MULTISAMPLE: u32 = 0x9100;
-pub const GL_TEXTURE_BINDING_2D_MULTISAMPLE: u32 = 0x9104;
-pub const GL_TEXTURE_TARGET: u32 = 0x1006;
 pub const GL_FRAMEBUFFER: u32 = 0x8D40;
 pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
 pub const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
@@ -167,6 +171,7 @@ pub const GL_RENDERBUFFER_HEIGHT: u32 = 0x8D43;
 pub const GL_RENDERBUFFER_INTERNAL_FORMAT: u32 = 0x8D44;
 pub const GL_RENDERBUFFER_SAMPLES: u32 = 0x8CAB;
 pub const GL_ACTIVE_UNIFORMS: u32 = 0x8B86;
+pub const GL_ACTIVE_UNIFORM_BLOCKS: u32 = 0x8A36;
 pub const GL_VERSION: u32 = 0x1F02;
 pub const GL_EXTENSIONS: u32 = 0x1F03;
 pub const GL_NUM_EXTENSIONS: u32 = 0x821D;
@@ -401,6 +406,8 @@ pub struct ProgramInfo {
     pub program: u32,
     pub uniform_count: i32,
     pub candidates: Vec<String>,
+    pub uniform_block_count: i32,
+    pub uniform_blocks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,6 +513,8 @@ pub enum EventKind {
         fbo: u32,
     },
     BlitFramebuffer {
+        read_fbo: Option<u32>,
+        draw_fbo: Option<u32>,
         src: [i32; 4],
         dst: [i32; 4],
         mask: u32,
@@ -552,10 +561,12 @@ pub enum EventKind {
     PopAttrib,
     DebugGroup {
         push: bool,
+        text_idx: Option<u16>,
     },
     ObjectLabel {
         identifier: u32,
         name: u32,
+        text_idx: Option<u16>,
     },
     DrawArrays {
         mode: u32,
@@ -622,6 +633,8 @@ pub struct CompletedTrace {
     pub initial_snapshot: Option<GlStateSnapshot>,
     pub events: Vec<TraceEvent>,
     pub samples: Vec<TargetSample>,
+    pub skipped_samples: u32,
+    pub debug_strings: Vec<String>,
     pub programs: Vec<ProgramInfo>,
     pub timing: TimestampSummary,
     pub coverage: CoverageReport,
@@ -631,6 +644,9 @@ pub struct CompletedTrace {
 pub trait GlProbeBackend {
     fn supports_query_buffer_object(&mut self) -> bool;
     fn is_conditional_render_active(&self) -> bool {
+        false
+    }
+    fn is_compiling_display_list(&mut self) -> bool {
         false
     }
     fn snapshot_state(&mut self) -> GlStateSnapshot;
@@ -966,13 +982,32 @@ impl TimestampRing {
     }
 }
 
+fn sanitize_bounded_string(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for c in raw.chars() {
+        let mapped = if c == '\r' || c == '\n' || c.is_control() {
+            ' '
+        } else {
+            c
+        };
+        if out.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
 /// Core one-shot frame tracer state machine and binary event recorder.
 pub struct FrameTracer {
     state: TracerState,
     scope: Option<PresentScope>,
+    scope_mismatch_logged: bool,
+    scope_mismatch_warning_pending: bool,
     scoped_frame_count: u64,
     hotkey_was_down: bool,
     trace_on_frame_fired: bool,
+    capturing_from_trace_on_frame: bool,
     capturing_frame: u64,
     window_width: i32,
     window_height: i32,
@@ -985,7 +1020,10 @@ pub struct FrameTracer {
     dropped_seq_last: u64,
     initial_snapshot: Option<GlStateSnapshot>,
     samples: Vec<TargetSample>,
+    skipped_samples: u32,
+    debug_strings: Vec<String>,
     sampled_fbos: HashSet<u32>,
+    written_fbos: HashSet<u32>,
     programs: Vec<ProgramInfo>,
     inspected_programs: HashSet<u32>,
     current_draw_fbo: u32,
@@ -997,6 +1035,7 @@ pub struct FrameTracer {
     fbo_has_draws: bool,
     state_dirty: bool,
     last_draw_key: Option<DrawStateKey>,
+    has_uncollapsed_low_occupancy_draws: bool,
     conditional_render_active: bool,
 }
 
@@ -1011,9 +1050,12 @@ impl FrameTracer {
         Self {
             state: TracerState::Idle,
             scope: None,
+            scope_mismatch_logged: false,
+            scope_mismatch_warning_pending: false,
             scoped_frame_count: 0,
             hotkey_was_down: false,
             trace_on_frame_fired: false,
+            capturing_from_trace_on_frame: false,
             capturing_frame: 0,
             window_width: 0,
             window_height: 0,
@@ -1026,7 +1068,10 @@ impl FrameTracer {
             dropped_seq_last: 0,
             initial_snapshot: None,
             samples: Vec::new(),
+            skipped_samples: 0,
+            debug_strings: Vec::new(),
             sampled_fbos: HashSet::new(),
+            written_fbos: HashSet::new(),
             programs: Vec::new(),
             inspected_programs: HashSet::new(),
             current_draw_fbo: 0,
@@ -1038,8 +1083,13 @@ impl FrameTracer {
             fbo_has_draws: false,
             state_dirty: false,
             last_draw_key: None,
+            has_uncollapsed_low_occupancy_draws: false,
             conditional_render_active: false,
         }
+    }
+
+    pub fn take_scope_mismatch_warning(&mut self) -> bool {
+        core::mem::take(&mut self.scope_mismatch_warning_pending)
     }
 
     pub fn state(&self) -> TracerState {
@@ -1099,18 +1149,28 @@ impl FrameTracer {
         if hglrc == 0 || !self.scope.is_some_and(|s| s.hglrc == hglrc) {
             return false;
         }
+        if self.state == TracerState::Capturing && self.capturing_from_trace_on_frame {
+            self.trace_on_frame_fired = false;
+        }
+        self.capturing_from_trace_on_frame = false;
         self.scope = None;
+        self.scope_mismatch_logged = false;
+        self.scope_mismatch_warning_pending = false;
         self.scoped_frame_count = 0;
         self.state = TracerState::Idle;
         self.events.clear();
         self.samples.clear();
+        self.skipped_samples = 0;
+        self.debug_strings.clear();
         self.sampled_fbos.clear();
+        self.written_fbos.clear();
         self.programs.clear();
         self.inspected_programs.clear();
         self.initial_snapshot = None;
         self.fbo_has_draws = false;
         self.state_dirty = false;
         self.last_draw_key = None;
+        self.has_uncollapsed_low_occupancy_draws = false;
         true
     }
 
@@ -1145,6 +1205,9 @@ impl FrameTracer {
             self.sample_target(SampleReason::BeforePresent, backend);
             self.fbo_has_draws = false;
         }
+        if self.written_fbos.remove(&0) {
+            self.sample_target_fbo(Some(0), SampleReason::BeforePresent, backend);
+        }
         backend.end_timestamp_span();
     }
 
@@ -1166,8 +1229,25 @@ impl FrameTracer {
         coverage: CoverageReport,
     ) -> (Option<CompletedTrace>, Vec<DeferredTimingRecord>) {
         // Scope strictly to the active presenting (context, window) pair.
+        let rising_hotkey = hotkey_down && !self.hotkey_was_down && is_foreground;
         let tracked = *self.scope.get_or_insert(scope);
-        if tracked != scope || !successful {
+        if tracked != scope {
+            if successful && rising_hotkey && self.state == TracerState::Idle {
+                self.scope = Some(scope);
+                self.scoped_frame_count = 0;
+                self.window_width = 0;
+                self.window_height = 0;
+                self.scope_mismatch_logged = false;
+                self.scope_mismatch_warning_pending = false;
+            } else {
+                if successful && !self.scope_mismatch_logged {
+                    self.scope_mismatch_logged = true;
+                    self.scope_mismatch_warning_pending = true;
+                }
+                return (None, Vec::new());
+            }
+        }
+        if !successful {
             return (None, Vec::new());
         }
 
@@ -1187,7 +1267,6 @@ impl FrameTracer {
             }
         }
 
-        let rising_hotkey = hotkey_down && !self.hotkey_was_down && is_foreground;
         self.hotkey_was_down = hotkey_down;
 
         if rising_hotkey && self.state == TracerState::Idle {
@@ -1220,6 +1299,9 @@ impl FrameTracer {
                     self.sample_target(SampleReason::BeforePresent, backend);
                     self.fbo_has_draws = false;
                 }
+                if self.written_fbos.remove(&0) {
+                    self.sample_target_fbo(Some(0), SampleReason::BeforePresent, backend);
+                }
                 backend.end_timestamp_span();
                 let resolved = backend.poll_pending_timestamps(false);
                 let timing = backend.timestamp_summary();
@@ -1230,14 +1312,17 @@ impl FrameTracer {
                     .collect::<Vec<_>>();
                 self.state = TracerState::Finalizing;
                 let completed = self.finalize_with_timing(coverage, timing);
+                self.capturing_from_trace_on_frame = false;
                 self.state = TracerState::Idle;
                 (Some(completed), deferred)
             }
             TracerState::Armed => {
-                if trace_on_frame >= 2 && frame + 1 == trace_on_frame {
+                let from_trace_on_frame = trace_on_frame >= 2 && frame + 1 == trace_on_frame;
+                if from_trace_on_frame {
                     self.trace_on_frame_fired = true;
                 }
                 self.begin_capture(frame + 1, backend);
+                self.capturing_from_trace_on_frame = from_trace_on_frame;
                 (None, Vec::new())
             }
             TracerState::Idle | TracerState::Finalizing => (None, Vec::new()),
@@ -1255,12 +1340,17 @@ impl FrameTracer {
         self.dropped_seq_first = 0;
         self.dropped_seq_last = 0;
         self.samples.clear();
+        self.skipped_samples = 0;
+        self.debug_strings.clear();
         self.sampled_fbos.clear();
+        self.written_fbos.clear();
         self.programs.clear();
         self.inspected_programs.clear();
         self.fbo_has_draws = false;
         self.state_dirty = false;
         self.last_draw_key = None;
+        self.has_uncollapsed_low_occupancy_draws = false;
+        self.capturing_from_trace_on_frame = false;
 
         backend.begin_timestamp_span(frame);
 
@@ -1303,6 +1393,8 @@ impl FrameTracer {
             initial_snapshot: self.initial_snapshot.take(),
             events: std::mem::take(&mut self.events),
             samples: std::mem::take(&mut self.samples),
+            skipped_samples: self.skipped_samples,
+            debug_strings: std::mem::take(&mut self.debug_strings),
             programs: std::mem::take(&mut self.programs),
             timing,
             coverage,
@@ -1361,6 +1453,19 @@ impl FrameTracer {
             self.last_draw_key = None;
         }
 
+        if self.has_uncollapsed_low_occupancy_draws && self.events.len() >= self.event_capacity {
+            // Collapse adjacent collapsible draws accumulated below the 75%
+            // high-water mark before evicting or dropping any event.
+            self.events.dedup_by(|cur, prev| {
+                let merge = cur.kind.is_collapsible_draw() && prev.kind.is_collapsible_draw();
+                if merge {
+                    prev.repeat_count = prev.repeat_count.saturating_add(cur.repeat_count);
+                }
+                merge
+            });
+            self.has_uncollapsed_low_occupancy_draws = false;
+        }
+
         if self.events.len() >= self.event_capacity {
             // If full, try collapsing into an earlier trailing draw when possible
             // before dropping; never evict critical transition events silently.
@@ -1384,10 +1489,53 @@ impl FrameTracer {
             return;
         }
 
+        if kind.is_collapsible_draw()
+            && self
+                .events
+                .last()
+                .is_some_and(|e| e.kind.is_collapsible_draw())
+        {
+            self.has_uncollapsed_low_occupancy_draws = true;
+        }
         self.events.push(TraceEvent {
             seq,
             repeat_count: 1,
             kind,
+        });
+    }
+
+    fn intern_debug_string(&mut self, text: Option<&str>) -> Option<u16> {
+        let raw = text?;
+        if raw.is_empty() || self.debug_strings.len() >= MAX_DEBUG_STRINGS {
+            return None;
+        }
+        let sanitized = sanitize_bounded_string(raw, MAX_DEBUG_STRING_LEN);
+        let trimmed = sanitized.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let idx = self.debug_strings.len();
+        self.debug_strings.push(trimmed.to_owned());
+        u16::try_from(idx).ok()
+    }
+
+    pub fn record_debug_group(&mut self, push: bool, text: Option<&str>) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        let text_idx = self.intern_debug_string(text);
+        self.record_event(EventKind::DebugGroup { push, text_idx });
+    }
+
+    pub fn record_object_label(&mut self, identifier: u32, name: u32, text: Option<&str>) {
+        if self.state != TracerState::Capturing {
+            return;
+        }
+        let text_idx = self.intern_debug_string(text);
+        self.record_event(EventKind::ObjectLabel {
+            identifier,
+            name,
+            text_idx,
         });
     }
 
@@ -1460,6 +1608,9 @@ impl FrameTracer {
         }
         if affects_draw {
             self.current_draw_fbo = fbo;
+            if self.written_fbos.remove(&fbo) {
+                self.fbo_has_draws = true;
+            }
         }
         self.record_event(EventKind::BindFramebuffer { target, fbo });
     }
@@ -1496,6 +1647,7 @@ impl FrameTracer {
 
     pub fn on_blit<B: GlProbeBackend>(
         &mut self,
+        named_fbos: Option<(u32, u32)>,
         src: [i32; 4],
         dst: [i32; 4],
         mask: u32,
@@ -1510,11 +1662,22 @@ impl FrameTracer {
             self.fbo_has_draws = false;
         }
         self.record_event(EventKind::BlitFramebuffer {
+            read_fbo: named_fbos.map(|(r, _)| r),
+            draw_fbo: named_fbos.map(|(_, d)| d),
             src,
             dst,
             mask,
             filter,
         });
+        if mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT) != 0 {
+            let dst_fbo = named_fbos.map(|(_, d)| d).unwrap_or(self.current_draw_fbo);
+            self.sampled_fbos.remove(&dst_fbo);
+            if dst_fbo == self.current_draw_fbo {
+                self.fbo_has_draws = true;
+            } else {
+                self.written_fbos.insert(dst_fbo);
+            }
+        }
     }
 
     pub fn on_enable(&mut self, cap: u32, enabled: bool) {
@@ -1554,15 +1717,36 @@ impl FrameTracer {
     /// Samples empirical color & depth statistics on the active draw FBO before
     /// the host switches away from it, clears it, blits from it, or presents.
     pub fn sample_target<B: GlProbeBackend>(&mut self, reason: SampleReason, backend: &mut B) {
-        if self.samples.len() >= MAX_SAMPLES_PER_TRACE {
+        self.sample_target_fbo(None, reason, backend);
+    }
+
+    pub fn sample_target_fbo<B: GlProbeBackend>(
+        &mut self,
+        fbo_override: Option<u32>,
+        reason: SampleReason,
+        backend: &mut B,
+    ) {
+        let limit = if reason == SampleReason::BeforePresent {
+            MAX_SAMPLES_PER_TRACE
+        } else {
+            MAX_SAMPLES_PER_TRACE - 1
+        };
+        if self.samples.len() >= limit || backend.is_compiling_display_list() {
+            self.skipped_samples = self.skipped_samples.saturating_add(1);
             return;
         }
-        let fbo = self.current_draw_fbo;
+        let snap = backend.snapshot_state();
+        let fbo = match fbo_override {
+            Some(target) => target,
+            None => {
+                self.current_draw_fbo = snap.draw_fbo;
+                snap.draw_fbo
+            }
+        };
         if !self.sampled_fbos.insert(fbo) && reason != SampleReason::BeforePresent {
             return;
         }
 
-        let snap = backend.snapshot_state();
         let saved_read_fbo = backend.save_and_bind_read_fbo(fbo);
         if !backend.is_read_framebuffer_complete(fbo) {
             if let Some(prev) = saved_read_fbo {
@@ -1743,10 +1927,9 @@ pub mod real_gl {
 
     use crate::exports::{
         IDX_GL_BIND_TEXTURE, IDX_GL_DELETE_TEXTURES, IDX_GL_GEN_TEXTURES, IDX_GL_GET_BOOLEANV,
-        IDX_GL_GET_FLOATV, IDX_GL_GET_INTEGERV, IDX_GL_GET_STRING,
-        IDX_GL_GET_TEX_LEVEL_PARAMETERIV, IDX_GL_IS_ENABLED, IDX_GL_PIXEL_STOREI,
-        IDX_GL_PIXEL_TRANSFERF, IDX_GL_PIXEL_TRANSFERI, IDX_GL_READ_BUFFER, IDX_GL_READ_PIXELS,
-        IDX_GL_TEX_IMAGE_2D,
+        IDX_GL_GET_FLOATV, IDX_GL_GET_INTEGERV, IDX_GL_GET_STRING, IDX_GL_IS_ENABLED,
+        IDX_GL_PIXEL_STOREI, IDX_GL_PIXEL_TRANSFERF, IDX_GL_PIXEL_TRANSFERI, IDX_GL_READ_BUFFER,
+        IDX_GL_READ_PIXELS, IDX_GL_TEX_IMAGE_2D,
     };
     use crate::gl_dispatch::{self, InternalProcId};
     use crate::system_gl::try_resolve_probe_export_ptr;
@@ -1768,8 +1951,6 @@ pub mod real_gl {
     type GlDeleteTexturesFn = unsafe extern "system" fn(i32, *const u32);
     type GlTexImage2DFn =
         unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
-    type GlGetTexLevelParamivFn = unsafe extern "system" fn(u32, i32, u32, *mut i32);
-    type GlGetTextureParamivFn = unsafe extern "system" fn(u32, u32, *mut i32);
     type GlGetTextureLevelParamivFn = unsafe extern "system" fn(u32, i32, u32, *mut i32);
     type GlBindFramebufferFn = unsafe extern "system" fn(u32, u32);
     type GlBindRenderbufferFn = unsafe extern "system" fn(u32, u32);
@@ -1795,6 +1976,8 @@ pub mod real_gl {
     type GlGetProgramivFn = unsafe extern "system" fn(u32, u32, *mut i32);
     type GlGetActiveUniformFn =
         unsafe extern "system" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut u8);
+    type GlGetActiveUniformBlockNameFn =
+        unsafe extern "system" fn(u32, u32, i32, *mut i32, *mut u8);
 
     /// Tracks proxy-owned GL objects and cached GL capabilities per context
     /// for safe pre-forward deletion and zero redundant version queries.
@@ -1808,6 +1991,7 @@ pub mod real_gl {
         pub queries: [u32; TIMESTAMP_RING_DEPTH * 2],
         pub cached_gl_version: Option<(i32, i32)>,
         pub cached_has_qbo: Option<bool>,
+        pub cached_has_dsa: Option<bool>,
         pub cached_is_core_profile: Option<bool>,
         pub timestamp_ring: TimestampRing,
     }
@@ -1820,6 +2004,7 @@ pub mod real_gl {
             sub_pending_timings(pending_drained);
             self.cached_gl_version = None;
             self.cached_has_qbo = None;
+            self.cached_has_dsa = None;
             self.cached_is_core_profile = None;
             self.timestamp_ring = TimestampRing::new();
             out
@@ -1911,6 +2096,7 @@ pub mod real_gl {
             }
             self.cached_gl_version = None;
             self.cached_has_qbo = None;
+            self.cached_has_dsa = None;
             self.cached_is_core_profile = None;
             self.timestamp_ring = TimestampRing::new();
             drained
@@ -2059,11 +2245,25 @@ pub mod real_gl {
             let ver = self.gl_version();
             let is_core = if ver >= (3, 2) {
                 (self.get_int(GL_CONTEXT_PROFILE_MASK) & GL_CONTEXT_CORE_PROFILE_BIT) != 0
+            } else if ver == (3, 1) {
+                !self.has_extension("GL_ARB_compatibility")
+            } else if ver == (3, 0) {
+                (self.get_int(GL_CONTEXT_FLAGS) & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT) != 0
             } else {
                 false
             };
             self.objects.cached_is_core_profile = Some(is_core);
             is_core
+        }
+
+        unsafe fn has_direct_state_access(&mut self) -> bool {
+            if let Some(has_dsa) = self.objects.cached_has_dsa {
+                return has_dsa;
+            }
+            let ver = self.gl_version();
+            let has_dsa = ver >= (4, 5) || self.has_extension("GL_ARB_direct_state_access");
+            self.objects.cached_has_dsa = Some(has_dsa);
+            has_dsa
         }
 
         fn query_color_component_type_inner(&mut self, fbo: u32) -> ColorComponentType {
@@ -2157,6 +2357,10 @@ pub mod real_gl {
 
         fn is_conditional_render_active(&self) -> bool {
             self.conditional_render_active.load(Ordering::Acquire)
+        }
+
+        fn is_compiling_display_list(&mut self) -> bool {
+            unsafe { !self.is_core_profile() && self.get_int(GL_LIST_INDEX) != 0 }
         }
 
         fn snapshot_state(&mut self) -> GlStateSnapshot {
@@ -2416,30 +2620,21 @@ pub mod real_gl {
                             &mut tex_level,
                         );
                         let level = tex_level.max(0);
-                        let (mut w, mut h, mut fmt, mut s) = (0, 0, 0, 0);
-                        // Prefer GL 4.5 DSA queries to avoid binding mismatch errors.
-                        if ver >= (4, 5) {
-                            if let (Some(gtp), Some(gtlp)) = (
-                                gl_dispatch::resolve_internal(
-                                    InternalProcId::GetTextureParameteriv,
-                                ),
-                                gl_dispatch::resolve_internal(
-                                    InternalProcId::GetTextureLevelParameteriv,
-                                ),
+                        // Prefer GL 4.5 / ARB_direct_state_access queries to avoid
+                        // guessing a texture bind target (which can raise GL errors
+                        // on non-2D attachments).
+                        if self.has_direct_state_access() {
+                            if let Some(gtlp) = gl_dispatch::resolve_internal(
+                                InternalProcId::GetTextureLevelParameteriv,
                             ) {
-                                let get_tp: GlGetTextureParamivFn =
-                                    core::mem::transmute(gtp.as_ptr());
                                 let get_tlp: GlGetTextureLevelParamivFn =
                                     core::mem::transmute(gtlp.as_ptr());
-                                let mut target = 0i32;
-                                get_tp(tex, GL_TEXTURE_TARGET, &mut target);
-                                let is_msaa = target as u32 == GL_TEXTURE_2D_MULTISAMPLE;
+                                let (mut w, mut h, mut fmt, mut s) = (0, 0, 0, 0);
                                 get_tlp(tex, level, GL_TEXTURE_WIDTH, &mut w);
                                 get_tlp(tex, level, GL_TEXTURE_HEIGHT, &mut h);
                                 get_tlp(tex, level, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
-                                if is_msaa {
-                                    get_tlp(tex, level, GL_TEXTURE_SAMPLES, &mut s);
-                                }
+                                get_tlp(tex, level, GL_TEXTURE_SAMPLES, &mut s);
+                                let is_msaa = s > 0;
                                 return AttachmentInfo {
                                     object_type: if is_msaa {
                                         AttachmentObjectType::Texture2DMultisample
@@ -2455,41 +2650,15 @@ pub mod real_gl {
                             }
                         }
 
-                        // Pre-4.5 fallback: match target/binding against MSAA sample count.
-                        let (sample_buffers, _) = self.query_sample_buffers(fbo);
-                        let is_msaa = sample_buffers > 0 && ver >= (3, 2);
-                        let (target, binding_pname) = if is_msaa {
-                            (GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_BINDING_2D_MULTISAMPLE)
-                        } else {
-                            (GL_TEXTURE_2D, GL_TEXTURE_BINDING_2D)
-                        };
-                        let prev = self.get_int(binding_pname) as u32;
-                        if let (Some(bt), Some(gt)) = (
-                            try_resolve_probe_export_ptr(IDX_GL_BIND_TEXTURE),
-                            try_resolve_probe_export_ptr(IDX_GL_GET_TEX_LEVEL_PARAMETERIV),
-                        ) {
-                            let bind: GlBindTextureFn = core::mem::transmute(bt.as_ptr());
-                            let get_lvl: GlGetTexLevelParamivFn = core::mem::transmute(gt.as_ptr());
-                            bind(target, tex);
-                            get_lvl(target, level, GL_TEXTURE_WIDTH, &mut w);
-                            get_lvl(target, level, GL_TEXTURE_HEIGHT, &mut h);
-                            get_lvl(target, level, GL_TEXTURE_INTERNAL_FORMAT, &mut fmt);
-                            if is_msaa {
-                                get_lvl(target, level, GL_TEXTURE_SAMPLES, &mut s);
-                            }
-                            bind(target, prev);
-                        }
+                        // Pre-4.5 without ARB_direct_state_access: avoid binding
+                        // guessed targets (never trigger GL errors on non-2D textures).
                         AttachmentInfo {
-                            object_type: if is_msaa {
-                                AttachmentObjectType::Texture2DMultisample
-                            } else {
-                                AttachmentObjectType::Texture2D
-                            },
+                            object_type: AttachmentObjectType::Texture2D,
                             name: tex,
-                            width: w,
-                            height: h,
-                            internal_format: fmt as u32,
-                            samples: s,
+                            width: 0,
+                            height: 0,
+                            internal_format: 0,
+                            samples: 0,
                         }
                     }
                     GL_RENDERBUFFER => {
@@ -2980,7 +3149,8 @@ pub mod real_gl {
                         name_buf.as_mut_ptr(),
                     );
                     if len > 0 {
-                        let name = String::from_utf8_lossy(&name_buf[..len as usize]);
+                        let clamped = (len as usize).min(name_buf.len());
+                        let name = String::from_utf8_lossy(&name_buf[..clamped]);
                         let low = name.to_ascii_lowercase();
                         if low.contains("view")
                             || low.contains("proj")
@@ -2992,10 +3162,49 @@ pub mod real_gl {
                         }
                     }
                 }
+                let mut uniform_block_count = 0i32;
+                let mut uniform_blocks = Vec::new();
+                if self.gl_version() >= (3, 1) {
+                    get_prog(program, GL_ACTIVE_UNIFORM_BLOCKS, &mut uniform_block_count);
+                    let block_limit =
+                        uniform_block_count.clamp(0, MAX_UNIFORM_BLOCKS_PER_PROGRAM) as u32;
+                    if block_limit > 0 {
+                        if let Some(gbn) =
+                            gl_dispatch::resolve_internal(InternalProcId::GetActiveUniformBlockName)
+                        {
+                            let get_block_name: GlGetActiveUniformBlockNameFn =
+                                core::mem::transmute(gbn.as_ptr());
+                            for i in 0..block_limit {
+                                let mut len = 0i32;
+                                get_block_name(
+                                    program,
+                                    i,
+                                    name_buf.len() as i32,
+                                    &mut len,
+                                    name_buf.as_mut_ptr(),
+                                );
+                                let clamped_len = len.clamp(0, name_buf.len() as i32) as usize;
+                                let slice = &name_buf[..clamped_len];
+                                let nul_end =
+                                    slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                                if nul_end > 0 {
+                                    let raw = String::from_utf8_lossy(&slice[..nul_end]);
+                                    let clean = sanitize_bounded_string(&raw, MAX_DEBUG_STRING_LEN);
+                                    let trimmed = clean.trim_end();
+                                    if !trimmed.is_empty() {
+                                        uniform_blocks.push(trimmed.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Some(ProgramInfo {
                     program,
                     uniform_count: count,
                     candidates,
+                    uniform_block_count,
+                    uniform_blocks,
                 })
             }
         }
@@ -3103,6 +3312,7 @@ mod tests {
         samples: i32,
         fbo_complete: bool,
         conditional_active: bool,
+        compiling_display_list: bool,
         has_color_attachment: bool,
         color_component_type: ColorComponentType,
         att_width: i32,
@@ -3144,6 +3354,7 @@ mod tests {
                 samples: 0,
                 fbo_complete: true,
                 conditional_active: false,
+                compiling_display_list: false,
                 has_color_attachment: true,
                 color_component_type: ColorComponentType::NormalizedOrFloat,
                 att_width: 1920,
@@ -3178,6 +3389,9 @@ mod tests {
         }
         fn is_conditional_render_active(&self) -> bool {
             self.conditional_active
+        }
+        fn is_compiling_display_list(&mut self) -> bool {
+            self.compiling_display_list
         }
         fn snapshot_state(&mut self) -> GlStateSnapshot {
             self.snapshot_calls += 1;
@@ -3263,6 +3477,8 @@ mod tests {
                 program,
                 uniform_count: 1,
                 candidates: vec!["uViewProj".to_owned()],
+                uniform_block_count: 1,
+                uniform_blocks: vec!["PerFrameUBO".to_owned()],
             })
         }
         fn save_query_buffer_binding(&mut self) -> u32 {
@@ -3522,6 +3738,7 @@ mod tests {
         // MSAA target: must resolve color first and never read depth directly.
         backend.sample_buffers = 1;
         backend.samples = 4;
+        backend.snapshot.draw_fbo = 9;
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 9, &mut backend);
         tracer.on_draw(
             EventKind::DrawArrays {
@@ -3543,6 +3760,7 @@ mod tests {
 
         // MSAA + active conditional rendering: skip resolve cleanly.
         tracer.set_conditional_render_active(true);
+        backend.snapshot.draw_fbo = 12;
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 12, &mut backend);
         tracer.on_draw(
             EventKind::DrawArrays {
@@ -3553,6 +3771,7 @@ mod tests {
             &mut backend,
         );
         tracer.on_blit(
+            None,
             [0, 0, 10, 10],
             [0, 0, 10, 10],
             GL_COLOR_BUFFER_BIT,
@@ -3581,6 +3800,7 @@ mod tests {
 
         // Single-sample integer color attachment: skips color readback cleanly.
         backend.color_component_type = ColorComponentType::Integer;
+        backend.snapshot.draw_fbo = 2;
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 2, &mut backend);
         tracer.on_draw(
             EventKind::DrawArrays {
@@ -3602,6 +3822,7 @@ mod tests {
         // MSAA integer color attachment: skips resolve completely.
         backend.sample_buffers = 1;
         backend.samples = 4;
+        backend.snapshot.draw_fbo = 3;
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 3, &mut backend);
         tracer.on_draw(
             EventKind::DrawArrays {
@@ -3621,6 +3842,7 @@ mod tests {
 
         // Colored MSAA target followed by depth-only MSAA target of the SAME size (64x64).
         backend.color_component_type = ColorComponentType::NormalizedOrFloat;
+        backend.snapshot.draw_fbo = 4;
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 4, &mut backend);
         tracer.on_draw(
             EventKind::DrawArrays {
@@ -3635,6 +3857,7 @@ mod tests {
         assert!(tracer.samples[2].color_stats.is_some());
 
         backend.has_color_attachment = false;
+        backend.snapshot.draw_fbo = 5;
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 5, &mut backend);
         tracer.on_draw(
             EventKind::DrawArrays {
@@ -3974,5 +4197,470 @@ mod tests {
         assert!(done.truncated);
         assert_eq!(done.dropped_count, 7);
         assert_eq!(done.dropped_seq_range, Some((9, 21)));
+    }
+
+    #[test]
+    fn stale_current_draw_fbo_is_corrected_from_driver_snapshot() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(1, &mut backend);
+        assert_eq!(tracer.current_draw_fbo, 7);
+
+        // Simulate external deletion of FBO 7 resetting GL_DRAW_FRAMEBUFFER_BINDING to 0.
+        backend.snapshot.draw_fbo = 0;
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.sample_target(SampleReason::BeforeClear, &mut backend);
+        assert_eq!(tracer.current_draw_fbo, 0);
+        assert_eq!(tracer.samples.len(), 1);
+        assert_eq!(tracer.samples[0].fbo, 0);
+    }
+
+    #[test]
+    fn compiling_display_list_skips_sampling_and_records_skip_count() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend {
+            compiling_display_list: true,
+            ..Default::default()
+        };
+        tracer.begin_capture(1, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+        let done = tracer.finalize(CoverageReport::default());
+        assert!(done.samples.is_empty());
+        assert_eq!(done.skipped_samples, 1);
+        assert_eq!(backend.read_color_calls, 0);
+    }
+
+    #[test]
+    fn reserved_before_present_slot_and_skipped_samples() {
+        let scope = PresentScope {
+            hglrc: 0x1,
+            hwnd: 0x2,
+        };
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.on_present_swap(
+            scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        tracer.begin_capture(2, &mut backend);
+
+        for fbo in 1..=20u32 {
+            backend.snapshot.draw_fbo = fbo;
+            tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, &mut backend);
+            tracer.on_draw(
+                EventKind::DrawArrays {
+                    mode: 4,
+                    first: 0,
+                    count: 3,
+                },
+                &mut backend,
+            );
+            tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+        }
+
+        // Bind default framebuffer and present: reserved final slot must capture BeforePresent.
+        backend.snapshot.draw_fbo = 0;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 0, &mut backend);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        tracer.prepare_present_sample(scope, &mut backend);
+
+        let done = tracer.finalize(CoverageReport::default());
+        assert_eq!(done.samples.len(), MAX_SAMPLES_PER_TRACE);
+        let last = done.samples.last().expect("reserved BeforePresent sample");
+        assert_eq!(last.reason, SampleReason::BeforePresent);
+        assert_eq!(last.fbo, 0);
+        assert_eq!(
+            done.skipped_samples,
+            (20 - (MAX_SAMPLES_PER_TRACE - 1)) as u32
+        );
+    }
+
+    #[test]
+    fn blit_destination_tracking_for_default_and_named_fbos() {
+        let scope = PresentScope {
+            hglrc: 0x1,
+            hwnd: 0x2,
+        };
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        backend.snapshot.draw_fbo = 0;
+        tracer.on_present_swap(
+            scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        tracer.begin_capture(2, &mut backend);
+
+        // Stencil-only blit must not mark destination written.
+        tracer.on_blit(
+            None,
+            [0, 0, 10, 10],
+            [0, 0, 10, 10],
+            GL_STENCIL_BUFFER_BIT,
+            GL_NEAREST,
+            &mut backend,
+        );
+        assert!(!tracer.fbo_has_draws);
+
+        // Color blit into currently bound default FBO 0 must trigger BeforePresent.
+        tracer.on_blit(
+            None,
+            [0, 0, 10, 10],
+            [0, 0, 10, 10],
+            GL_COLOR_BUFFER_BIT,
+            GL_NEAREST,
+            &mut backend,
+        );
+        assert!(tracer.fbo_has_draws);
+        tracer.prepare_present_sample(scope, &mut backend);
+        assert_eq!(tracer.samples.len(), 1);
+        assert_eq!(tracer.samples[0].reason, SampleReason::BeforePresent);
+        assert_eq!(tracer.samples[0].fbo, 0);
+        assert!(tracer.events.iter().any(|e| matches!(
+            e.kind,
+            EventKind::BlitFramebuffer {
+                read_fbo: None,
+                draw_fbo: None,
+                ..
+            }
+        )));
+
+        // Named blit writes FBO 5 without marking unrelated current FBO 7.
+        backend.snapshot.draw_fbo = 7;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 7, &mut backend);
+        tracer.on_blit(
+            Some((3, 5)),
+            [0, 0, 10, 10],
+            [0, 0, 10, 10],
+            GL_COLOR_BUFFER_BIT,
+            GL_NEAREST,
+            &mut backend,
+        );
+        assert!(!tracer.fbo_has_draws);
+        assert!(tracer.written_fbos.contains(&5));
+        assert!(tracer.events.iter().any(|e| matches!(
+            e.kind,
+            EventKind::BlitFramebuffer {
+                read_fbo: Some(3),
+                draw_fbo: Some(5),
+                ..
+            }
+        )));
+
+        // Binding written FBO 5 flips fbo_has_draws; switching to 7 (before host bind
+        // takes effect, so driver snapshot still reports 5) samples FBO 5.
+        backend.snapshot.draw_fbo = 5;
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 5, &mut backend);
+        assert!(tracer.fbo_has_draws);
+        assert!(!tracer.written_fbos.contains(&5));
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 7, &mut backend);
+        backend.snapshot.draw_fbo = 7;
+        assert_eq!(tracer.samples.len(), 2);
+        assert_eq!(tracer.samples[1].fbo, 5);
+        assert_eq!(tracer.samples[1].reason, SampleReason::BeforeFboSwitch);
+
+        // Named blit to 0 while current FBO is 7 (no subsequent bind) still samples FBO 0.
+        tracer.on_blit(
+            Some((5, 0)),
+            [0, 0, 10, 10],
+            [0, 0, 10, 10],
+            GL_COLOR_BUFFER_BIT,
+            GL_NEAREST,
+            &mut backend,
+        );
+        assert!(!tracer.fbo_has_draws);
+        assert!(tracer.written_fbos.contains(&0));
+        tracer.prepare_present_sample(scope, &mut backend);
+        assert_eq!(tracer.samples.len(), 3);
+        assert_eq!(tracer.samples[2].fbo, 0);
+        assert_eq!(tracer.samples[2].reason, SampleReason::BeforePresent);
+        assert_eq!(tracer.current_draw_fbo, 7);
+    }
+
+    #[test]
+    fn foreground_hotkey_switches_scope_and_mismatch_warns_once() {
+        let splash = PresentScope {
+            hglrc: 0x10,
+            hwnd: 0x11,
+        };
+        let main_scope = PresentScope {
+            hglrc: 0x20,
+            hwnd: 0x22,
+        };
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+
+        tracer.on_present_swap(
+            splash,
+            true,
+            640,
+            480,
+            false,
+            false,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert!(!tracer.take_scope_mismatch_warning());
+
+        // First mismatch emits warning once.
+        tracer.on_present_swap(
+            main_scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert!(tracer.take_scope_mismatch_warning());
+        assert_eq!(tracer.scope(), Some(splash));
+
+        // Second mismatch does not re-emit warning.
+        tracer.on_present_swap(
+            main_scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert!(!tracer.take_scope_mismatch_warning());
+
+        // Background hotkey must NOT switch scope.
+        tracer.on_present_swap(
+            main_scope,
+            true,
+            1920,
+            1080,
+            true,
+            false,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.scope(), Some(splash));
+
+        // Foreground rising hotkey while Idle switches scope, arms, and begins capturing.
+        tracer.on_present_swap(
+            main_scope,
+            true,
+            1920,
+            1080,
+            true,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.scope(), Some(main_scope));
+        assert_eq!(tracer.scoped_frame_count(), 1);
+        assert_eq!(tracer.state(), TracerState::Capturing);
+
+        // While Capturing, a foreign hotkey must NOT switch scope.
+        tracer.on_present_swap(
+            splash,
+            true,
+            640,
+            480,
+            true,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.scope(), Some(main_scope));
+        assert_eq!(tracer.state(), TracerState::Capturing);
+    }
+
+    #[test]
+    fn context_deleted_during_capturing_allows_trace_on_frame_retry() {
+        let old_scope = PresentScope {
+            hglrc: 0x10,
+            hwnd: 0x20,
+        };
+        let new_scope = PresentScope {
+            hglrc: 0x30,
+            hwnd: 0x40,
+        };
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+
+        tracer.on_present_swap(
+            old_scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            2,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.state(), TracerState::Capturing);
+        assert!(tracer.is_trace_on_frame_fired());
+
+        assert!(tracer.on_context_deleted(old_scope.hglrc));
+        assert_eq!(tracer.state(), TracerState::Idle);
+        assert!(!tracer.is_trace_on_frame_fired());
+
+        tracer.on_present_swap(
+            new_scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            2,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        assert_eq!(tracer.state(), TracerState::Capturing);
+        let (done, _) = tracer.on_present_swap(
+            new_scope,
+            true,
+            1920,
+            1080,
+            false,
+            true,
+            2,
+            &mut backend,
+            CoverageReport::default(),
+        );
+        let done = done.expect("retry capture completes on new context");
+        assert_eq!(done.hglrc, new_scope.hglrc);
+        assert_eq!(done.frame, 2);
+    }
+
+    #[test]
+    fn low_occupancy_draw_collapsing_avoids_truncation() {
+        let mut tracer = FrameTracer::new(4096);
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(1, &mut backend);
+
+        for _ in 0..3000 {
+            tracer.on_draw(
+                EventKind::DrawArrays {
+                    mode: 4,
+                    first: 0,
+                    count: 3,
+                },
+                &mut backend,
+            );
+        }
+        for i in 0..1200 {
+            tracer.on_enable(GL_BLEND, i % 2 == 0);
+        }
+
+        let done = tracer.finalize(CoverageReport::default());
+        assert!(!done.truncated);
+        assert_eq!(done.dropped_count, 0);
+        assert_eq!(done.events.len(), 1201);
+        assert_eq!(done.events[0].repeat_count, 3000);
+    }
+
+    #[test]
+    fn debug_string_interning_sanitizes_truncates_and_caps() {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(1, &mut backend);
+
+        tracer.record_debug_group(true, Some("line1\r\nline2\t\x07end"));
+        let utf8_long = "é".repeat(100);
+        tracer.record_object_label(0x1702, 42, Some(&utf8_long));
+        tracer.record_debug_group(false, None);
+        tracer.record_debug_group(false, Some(""));
+        tracer.record_debug_group(false, Some("\r\n\t"));
+
+        for i in 0..(MAX_DEBUG_STRINGS + 5) {
+            tracer.record_object_label(0x1702, i as u32, Some(&format!("obj_{i}")));
+        }
+
+        let done = tracer.finalize(CoverageReport::default());
+        assert_eq!(done.debug_strings.len(), MAX_DEBUG_STRINGS);
+        assert_eq!(done.debug_strings[0], "line1  line2  end");
+        assert!(done.debug_strings[1].len() <= MAX_DEBUG_STRING_LEN);
+        assert_eq!(done.debug_strings[1], "é".repeat(MAX_DEBUG_STRING_LEN / 2));
+
+        assert!(matches!(
+            done.events[0].kind,
+            EventKind::DebugGroup {
+                push: true,
+                text_idx: Some(0)
+            }
+        ));
+        assert!(matches!(
+            done.events[1].kind,
+            EventKind::ObjectLabel {
+                identifier: 0x1702,
+                name: 42,
+                text_idx: Some(1)
+            }
+        ));
+        assert!(matches!(
+            done.events[2].kind,
+            EventKind::DebugGroup {
+                push: false,
+                text_idx: None
+            }
+        ));
+        assert!(matches!(
+            done.events[3].kind,
+            EventKind::DebugGroup {
+                push: false,
+                text_idx: None
+            }
+        ));
+        assert!(matches!(
+            done.events[4].kind,
+            EventKind::DebugGroup {
+                push: false,
+                text_idx: None
+            }
+        ));
+        assert!(matches!(
+            done.events.last().expect("capped event").kind,
+            EventKind::ObjectLabel { text_idx: None, .. }
+        ));
     }
 }

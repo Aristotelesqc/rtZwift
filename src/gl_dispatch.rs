@@ -173,6 +173,7 @@ pub enum InternalProcId {
     GenFramebuffers,
     GenQueries,
     GetActiveUniform,
+    GetActiveUniformBlockName,
     GetFramebufferAttachmentParamiv,
     GetProgramiv,
     GetQueryObjectui64v,
@@ -180,7 +181,6 @@ pub enum InternalProcId {
     GetRenderbufferParamiv,
     GetStringi,
     GetTextureLevelParameteriv,
-    GetTextureParameteriv,
     IsEnabledi,
     QueryCounter,
 }
@@ -202,6 +202,7 @@ const INTERNAL_PROC_NAMES: [&str; INTERNAL_PROC_COUNT] = [
     "glGenFramebuffers",
     "glGenQueries",
     "glGetActiveUniform",
+    "glGetActiveUniformBlockName",
     "glGetFramebufferAttachmentParameteriv",
     "glGetProgramiv",
     "glGetQueryObjectui64v",
@@ -209,7 +210,6 @@ const INTERNAL_PROC_NAMES: [&str; INTERNAL_PROC_COUNT] = [
     "glGetRenderbufferParameteriv",
     "glGetStringi",
     "glGetTextureLevelParameteriv",
-    "glGetTextureParameteriv",
     "glIsEnabledi",
     "glQueryCounter",
 ];
@@ -403,7 +403,7 @@ pub fn set_tls_current_hglrc(hglrc: usize) {
             None => (None, registry().generation()),
         }
     };
-    TLS_CACHE.with(|cell| {
+    let _ = TLS_CACHE.try_with(|cell| {
         if let Ok(mut cache) = cell.try_borrow_mut() {
             cache.hglrc = hglrc;
             cache.generation = gen;
@@ -417,13 +417,16 @@ pub fn set_tls_current_hglrc(hglrc: usize) {
 #[inline]
 pub fn current_table_tls_hit() -> Option<(usize, Arc<ModernGlTable>)> {
     let gen = registry().generation();
-    TLS_CACHE.with(|cell| {
-        let cache = cell.try_borrow().ok()?;
-        if cache.hglrc != 0 && cache.generation == gen {
-            return cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)));
-        }
-        None
-    })
+    TLS_CACHE
+        .try_with(|cell| {
+            let cache = cell.try_borrow().ok()?;
+            if cache.hglrc != 0 && cache.generation == gen {
+                return cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)));
+            }
+            None
+        })
+        .ok()
+        .flatten()
 }
 
 /// Returns the cached `Arc<ModernGlTable>` for the current thread's `HGLRC`,
@@ -442,10 +445,13 @@ pub fn current_table<F: FnOnce() -> usize>(
         return None;
     }
     set_tls_current_hglrc(hglrc);
-    TLS_CACHE.with(|cell| {
-        let cache = cell.try_borrow().ok()?;
-        cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)))
-    })
+    TLS_CACHE
+        .try_with(|cell| {
+            let cache = cell.try_borrow().ok()?;
+            cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)))
+        })
+        .ok()
+        .flatten()
 }
 
 pub fn collect_unwrapped_wgl_procs() -> Vec<String> {
@@ -678,7 +684,13 @@ mod platform {
             return;
         };
         with_active_tracer(|| {
-            hooks::trace_blit([sx0, sy0, sx1, sy1], [dx0, dy0, dx1, dy1], mask, filter)
+            hooks::trace_blit(
+                None,
+                [sx0, sy0, sx1, sy1],
+                [dx0, dy0, dx1, dy1],
+                mask,
+                filter,
+            )
         });
         let f: unsafe extern "system" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) =
             core::mem::transmute(p.as_ptr());
@@ -701,7 +713,13 @@ mod platform {
             return;
         };
         with_active_tracer(|| {
-            hooks::trace_blit([sx0, sy0, sx1, sy1], [dx0, dy0, dx1, dy1], mask, filter)
+            hooks::trace_blit(
+                None,
+                [sx0, sy0, sx1, sy1],
+                [dx0, dy0, dx1, dy1],
+                mask,
+                filter,
+            )
         });
         let f: unsafe extern "system" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) =
             core::mem::transmute(p.as_ptr());
@@ -726,7 +744,13 @@ mod platform {
             return;
         };
         with_active_tracer(|| {
-            hooks::trace_blit([sx0, sy0, sx1, sy1], [dx0, dy0, dx1, dy1], mask, filter)
+            hooks::trace_blit(
+                Some((read_fbo, draw_fbo)),
+                [sx0, sy0, sx1, sy1],
+                [dx0, dy0, dx1, dy1],
+                mask,
+                filter,
+            )
         });
         let f: unsafe extern "system" fn(
             u32,
@@ -1402,11 +1426,41 @@ mod platform {
         f(mode, ty, indirect);
     }
 
+    /// Reads a bounded UTF-8 debug/object label pointer while tracing.
+    ///
+    /// # Safety
+    /// When non-null, `ptr` must be readable for up to `min(len, 128)` bytes
+    /// when `len >= 0`, or up to the first NUL byte or 128 bytes when `len < 0`.
+    unsafe fn read_gl_label(len: i32, ptr: *const u8) -> Option<String> {
+        const MAX_LABEL_LEN: usize = crate::tracer::MAX_DEBUG_STRING_LEN;
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = if len < 0 {
+            let mut n = 0usize;
+            while n < MAX_LABEL_LEN && *ptr.add(n) != 0 {
+                n += 1;
+            }
+            core::slice::from_raw_parts(ptr, n)
+        } else {
+            let raw = core::slice::from_raw_parts(ptr, (len as usize).min(MAX_LABEL_LEN));
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            &raw[..end]
+        };
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
     unsafe extern "system" fn wrap_push_debug_group(src: u32, id: u32, len: i32, msg: *const u8) {
         let Some(p) = resolve_modern_slot(ModernProcId::PushDebugGroup) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_event(EventKind::DebugGroup { push: true }));
+        with_active_tracer(|| {
+            let label = unsafe { read_gl_label(len, msg) };
+            hooks::trace_debug_group(true, label.as_deref());
+        });
         let f: unsafe extern "system" fn(u32, u32, i32, *const u8) =
             core::mem::transmute(p.as_ptr());
         f(src, id, len, msg);
@@ -1416,7 +1470,7 @@ mod platform {
         let Some(p) = resolve_modern_slot(ModernProcId::PopDebugGroup) else {
             return;
         };
-        with_active_tracer(|| hooks::trace_event(EventKind::DebugGroup { push: false }));
+        with_active_tracer(|| hooks::trace_debug_group(false, None));
         let f: unsafe extern "system" fn() = core::mem::transmute(p.as_ptr());
         f();
     }
@@ -1426,10 +1480,8 @@ mod platform {
             return;
         };
         with_active_tracer(|| {
-            hooks::trace_event(EventKind::ObjectLabel {
-                identifier: ident,
-                name,
-            })
+            let text = unsafe { read_gl_label(len, label) };
+            hooks::trace_object_label(ident, name, text.as_deref());
         });
         let f: unsafe extern "system" fn(u32, u32, i32, *const u8) =
             core::mem::transmute(p.as_ptr());
@@ -1682,5 +1734,55 @@ mod tests {
         registry().on_delete_result(hglrc_a, true);
         registry().on_delete_result(hglrc_b, true);
         set_tls_current_hglrc(0);
+    }
+
+    #[test]
+    fn tls_helpers_do_not_panic_during_thread_teardown() {
+        const TEARDOWN_HGLRC: usize = 0x51_00FF;
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_thread = Arc::clone(&ran);
+
+        struct TeardownProbe(Option<Arc<AtomicBool>>);
+
+        impl Drop for TeardownProbe {
+            fn drop(&mut self) {
+                if let Some(flag) = self.0.take() {
+                    let _ = current_table_tls_hit();
+                    set_tls_current_hglrc(TEARDOWN_HGLRC);
+                    set_tls_current_hglrc(0);
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        thread_local! {
+            static TEARDOWN_PROBE: RefCell<TeardownProbe> = const { RefCell::new(TeardownProbe(None)) };
+        }
+
+        let handle = std::thread::spawn(move || {
+            // Register TEARDOWN_PROBE before TLS_CACHE so LIFO TLS teardown
+            // destroys TLS_CACHE first.
+            let _ = TEARDOWN_PROBE.try_with(|cell| {
+                cell.borrow_mut().0 = Some(ran_thread);
+            });
+            set_tls_current_hglrc(TEARDOWN_HGLRC);
+            assert!(current_table_tls_hit().is_some());
+        });
+
+        handle
+            .join()
+            .expect("thread teardown must not panic when calling TLS cache helpers");
+        registry().on_delete_result(TEARDOWN_HGLRC, true);
+        assert!(ran.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn internal_proc_ids_match_names_array() {
+        assert_eq!(INTERNAL_PROC_NAMES.len(), INTERNAL_PROC_COUNT);
+        assert_eq!(
+            INTERNAL_PROC_NAMES[InternalProcId::GetActiveUniformBlockName as usize],
+            "glGetActiveUniformBlockName"
+        );
+        assert!(!INTERNAL_PROC_NAMES.contains(&"glGetTextureParameteriv"));
     }
 }

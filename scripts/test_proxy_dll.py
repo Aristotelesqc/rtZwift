@@ -370,6 +370,14 @@ TRACE_FRAME_SCRIPT = textwrap.dedent(
     gl.glPushAttrib.argtypes = [c.c_uint]
     gl.glPopAttrib.argtypes = []
     gl.glDrawArrays.argtypes = [c.c_uint, c.c_int, c.c_int]
+    gl.glNewList.argtypes = [c.c_uint, c.c_uint]
+    gl.glNewList.restype = None
+    gl.glEndList.argtypes = []
+    gl.glEndList.restype = None
+    gl.glCallList.argtypes = [c.c_uint]
+    gl.glCallList.restype = None
+    gl.glDeleteLists.argtypes = [c.c_uint, c.c_int]
+    gl.glDeleteLists.restype = None
 
     hwnd = user32.CreateWindowExW(0, "STATIC", "rtz-trace", 0, 0, 0, 64, 64, None, None, None, None)
     assert hwnd
@@ -395,6 +403,10 @@ TRACE_FRAME_SCRIPT = textwrap.dedent(
     gl.glViewport(0, 0, 64, 64)
     gl.glEnable(0x0B71)
     gl.glClear(0x4000)
+    gl.glNewList(1, 0x1300)  # GL_COMPILE
+    gl.glDrawArrays(0x0004, 0, 0)
+    gl.glClear(0x4000)
+    gl.glEndList()
     gl.glBegin(0x0004)
     gl.glEnd()
     gl.glDrawArrays(0x0004, 0, 0)
@@ -407,6 +419,10 @@ TRACE_FRAME_SCRIPT = textwrap.dedent(
     assert gl.wglSwapBuffers(hdc) != 0
     err_after_swap2 = gl.glGetError()
     assert err_after_swap2 == 0, f"post-final-swap left glGetError() = {err_after_swap2}"
+    gl.glCallList(1)
+    err_after_replay = gl.glGetError()
+    assert err_after_replay == 0, f"display-list replay left glGetError() = {err_after_replay}"
+    gl.glDeleteLists(1, 1)
     assert gl.wglMakeCurrent(None, None) != 0
     assert gl.wglDeleteContext(hglrc) != 0
     user32.ReleaseDC(hwnd, hdc)
@@ -563,6 +579,8 @@ def main(argv: list[str]) -> int:
             "[initial_snapshot]",
             "[events]",
             "[coverage]",
+            "skipped=",
+            "scope=capture_frame_includes_readbacks",
             "unhooked_gl11_count=",
             "unwrapped_wgl_proc_count=",
             "Viewport",

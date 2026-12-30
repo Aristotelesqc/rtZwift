@@ -332,14 +332,14 @@ mod platform {
 
     impl SwapLayerGuard {
         fn enter() -> Self {
-            IN_SWAP_LAYER.with(|flag| flag.set(true));
+            let _ = IN_SWAP_LAYER.try_with(|flag| flag.set(true));
             Self
         }
     }
 
     impl Drop for SwapLayerGuard {
         fn drop(&mut self) {
-            IN_SWAP_LAYER.with(|flag| flag.set(false));
+            let _ = IN_SWAP_LAYER.try_with(|flag| flag.set(false));
         }
     }
 
@@ -458,12 +458,26 @@ mod platform {
         run_active_trace_with_gl(|t, b| t.on_clear_buffer(buffer, drawbuffer, b));
     }
 
-    pub fn trace_blit(src: [i32; 4], dst: [i32; 4], mask: u32, filter: u32) {
-        run_active_trace_with_gl(|t, b| t.on_blit(src, dst, mask, filter, b));
+    pub fn trace_blit(
+        named_fbos: Option<(u32, u32)>,
+        src: [i32; 4],
+        dst: [i32; 4],
+        mask: u32,
+        filter: u32,
+    ) {
+        run_active_trace_with_gl(|t, b| t.on_blit(named_fbos, src, dst, mask, filter, b));
     }
 
     pub fn trace_draw(kind: EventKind) {
         run_active_trace_with_gl(|t, b| t.on_draw(kind, b));
+    }
+
+    pub fn trace_debug_group(push: bool, text: Option<&str>) {
+        run_active_trace(|t| t.record_debug_group(push, text));
+    }
+
+    pub fn trace_object_label(identifier: u32, name: u32, text: Option<&str>) {
+        run_active_trace(|t| t.record_object_label(identifier, name, text));
     }
 
     unsafe fn gl_string(gl_get_string: GlGetStringFn, name: u32) -> String {
@@ -644,6 +658,7 @@ mod platform {
                             &mut backend,
                             coverage,
                         );
+                        let scope_mismatch = t.take_scope_mismatch_warning();
                         if done.is_none() && has_pending_timings {
                             deferred.extend(t.poll_deferred_timings(present_scope, &mut backend));
                         }
@@ -654,10 +669,19 @@ mod platform {
                         {
                             TRACE_ON_FRAME_DONE.store(true, Ordering::Relaxed);
                         }
-                        Some((done, deferred))
+                        Some((done, deferred, scope_mismatch))
                     })();
 
-                    if let Some((maybe_completed, deferred)) = maybe_out {
+                    if let Some((maybe_completed, deferred, scope_mismatch)) = maybe_out {
+                        if scope_mismatch {
+                            logging::log(
+                                LogLevel::Warn,
+                                &format!(
+                                    "frame tracer ignoring presents from secondary scope hglrc={:#x} hwnd={:#x}; press trace hotkey while focused on that window to switch",
+                                    present_scope.hglrc, present_scope.hwnd
+                                ),
+                            );
+                        }
                         if let Some(completed) = maybe_completed {
                             let _ = trace_writer::submit_trace(completed);
                         }
@@ -753,7 +777,10 @@ mod platform {
         let real_fn: WglSwapBuffersFn = core::mem::transmute(real_ptr.as_ptr());
         // Some drivers (e.g. Microsoft GDI Generic 1.1) implement
         // wglSwapLayerBuffers by re-entering wglSwapBuffers; avoid double-counting.
-        if IN_SWAP_LAYER.with(core::cell::Cell::get) {
+        if IN_SWAP_LAYER
+            .try_with(core::cell::Cell::get)
+            .unwrap_or(false)
+        {
             return real_fn(hdc);
         }
         prepare_present_sample(hdc);
@@ -898,6 +925,9 @@ mod platform {
                         if let Ok(mut t) = m.lock() {
                             if t.on_context_deleted(id) {
                                 set_tracing_mask(false);
+                                if !t.is_trace_on_frame_fired() {
+                                    TRACE_ON_FRAME_DONE.store(false, Ordering::Relaxed);
+                                }
                             }
                         }
                     }

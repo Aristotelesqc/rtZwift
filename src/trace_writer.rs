@@ -18,7 +18,7 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use crate::logging::{log_candidates, scrub_pii, ScrubContext};
-use crate::tracer::CompletedTrace;
+use crate::tracer::{CompletedTrace, EventKind};
 
 const TRACE_CHANNEL_CAPACITY: usize = 8;
 
@@ -72,7 +72,7 @@ fn append_deferred_timing(
 ) {
     let line = scrub_pii(
         &format!(
-            "\n[deferred_timing] frame={} last_duration_ns={:?} status={}\n",
+            "\n[deferred_timing] frame={} last_duration_ns={:?} status={} scope=capture_frame_includes_readbacks\n",
             rec.frame, rec.duration_ns, rec.status
         ),
         scrub,
@@ -125,7 +125,7 @@ pub fn format_trace(trace: &CompletedTrace, scrub: &ScrubContext) -> String {
     );
     let _ = writeln!(
         out,
-        "gpu_timestamp_timing completed_samples={} missed_samples={} last_duration_ns={:?} query_buffer_gated={}",
+        "gpu_timestamp_timing completed_samples={} missed_samples={} last_duration_ns={:?} query_buffer_gated={} scope=capture_frame_includes_readbacks",
         trace.timing.completed_samples,
         trace.timing.missed_samples,
         trace.timing.last_duration_ns,
@@ -166,14 +166,52 @@ pub fn format_trace(trace: &CompletedTrace, scrub: &ScrubContext) -> String {
 
     let _ = writeln!(out, "\n[events] count={}", trace.events.len());
     for ev in &trace.events {
-        let _ = writeln!(
-            out,
-            "seq={} count={} {:?}",
-            ev.seq, ev.repeat_count, ev.kind
-        );
+        match &ev.kind {
+            EventKind::DebugGroup {
+                push,
+                text_idx: Some(idx),
+            } => {
+                let text = trace
+                    .debug_strings
+                    .get(*idx as usize)
+                    .map_or("", String::as_str);
+                let _ = writeln!(
+                    out,
+                    "seq={} count={} DebugGroup {{ push: {}, text_idx: Some({}), text: {:?} }}",
+                    ev.seq, ev.repeat_count, push, idx, text
+                );
+            }
+            EventKind::ObjectLabel {
+                identifier,
+                name,
+                text_idx: Some(idx),
+            } => {
+                let text = trace
+                    .debug_strings
+                    .get(*idx as usize)
+                    .map_or("", String::as_str);
+                let _ = writeln!(
+                    out,
+                    "seq={} count={} ObjectLabel {{ identifier: {}, name: {}, text_idx: Some({}), text: {:?} }}",
+                    ev.seq, ev.repeat_count, identifier, name, idx, text
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "seq={} count={} {:?}",
+                    ev.seq, ev.repeat_count, ev.kind
+                );
+            }
+        }
     }
 
-    let _ = writeln!(out, "\n[target_samples] count={}", trace.samples.len());
+    let _ = writeln!(
+        out,
+        "\n[target_samples] count={} skipped={}",
+        trace.samples.len(),
+        trace.skipped_samples
+    );
     for sample in &trace.samples {
         let _ = writeln!(
             out,
@@ -203,8 +241,12 @@ pub fn format_trace(trace: &CompletedTrace, scrub: &ScrubContext) -> String {
     for prog in &trace.programs {
         let _ = writeln!(
             out,
-            "program={} uniform_count={} candidates={:?}",
-            prog.program, prog.uniform_count, prog.candidates
+            "program={} uniform_count={} candidates={:?} uniform_block_count={} uniform_blocks={:?}",
+            prog.program,
+            prog.uniform_count,
+            prog.candidates,
+            prog.uniform_block_count,
+            prog.uniform_blocks
         );
     }
 
@@ -307,7 +349,7 @@ impl TraceWriter {
                         TraceMessage::DeferredTiming(rec) => {
                             let line = scrub_pii(
                                 &format!(
-                                    "\n[deferred_timing] frame={} last_duration_ns={:?} status={}\n",
+                                    "\n[deferred_timing] frame={} last_duration_ns={:?} status={} scope=capture_frame_includes_readbacks\n",
                                     rec.frame, rec.duration_ns, rec.status
                                 ),
                                 &scrub,
@@ -441,20 +483,34 @@ mod tests {
             dropped_count: 0,
             dropped_seq_range: None,
             initial_snapshot: None,
-            events: vec![TraceEvent {
-                seq: 1,
-                repeat_count: 3,
-                kind: EventKind::DrawArrays {
-                    mode: 4,
-                    first: 0,
-                    count: 6,
+            events: vec![
+                TraceEvent {
+                    seq: 1,
+                    repeat_count: 3,
+                    kind: EventKind::DrawArrays {
+                        mode: 4,
+                        first: 0,
+                        count: 6,
+                    },
                 },
-            }],
+                TraceEvent {
+                    seq: 2,
+                    repeat_count: 1,
+                    kind: EventKind::DebugGroup {
+                        push: true,
+                        text_idx: Some(0),
+                    },
+                },
+            ],
             samples: Vec::new(),
+            skipped_samples: 2,
+            debug_strings: vec![r"Pass C:\Users\AliceRider\secret".to_owned()],
             programs: vec![crate::tracer::ProgramInfo {
                 program: 42,
                 uniform_count: 2,
                 candidates: vec![r"uPath=C:\Users\AliceRider\secret".to_owned()],
+                uniform_block_count: 1,
+                uniform_blocks: vec!["SceneUniforms".to_owned()],
             }],
             timing: TimestampSummary {
                 completed_samples: 3,
@@ -483,9 +539,13 @@ mod tests {
 
         assert!(text.contains("frame=7"));
         assert!(text.contains("completed_samples=3 missed_samples=1"));
-        assert!(
-            text.contains("[deferred_timing] frame=7 last_duration_ns=Some(432100) status=ready")
-        );
+        assert!(text.contains("scope=capture_frame_includes_readbacks"));
+        assert!(text.contains("[target_samples] count=0 skipped=2"));
+        assert!(text.contains("DebugGroup { push: true, text_idx: Some(0), text: \"Pass "));
+        assert!(text.contains("uniform_block_count=1 uniform_blocks=[\"SceneUniforms\"]"));
+        assert!(text.contains(
+            "[deferred_timing] frame=7 last_duration_ns=Some(432100) status=ready scope=capture_frame_includes_readbacks"
+        ));
         assert!(text.contains("unhooked_gl11=glFogf"));
         assert!(text.contains("unwrapped_wgl_proc=glCustomExt"));
         assert!(!text.contains("AliceRider"));
