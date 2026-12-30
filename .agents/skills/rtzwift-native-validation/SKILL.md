@@ -16,12 +16,12 @@ Governing rules are in [AGENTS.md](../../../AGENTS.md) and [docs/agents/pr-workf
 
 ## Frame traces and GPU profiling
 
-- When capturing an OpenGL frame trace (`F9` or equivalent debug trigger) or RenderDoc capture, test across representative scenes:
+- When capturing an OpenGL frame trace (`trace_hotkey` configured in `config.toml`, avoiding Zwift's `F9`/`F10` bindings, or `trace_on_frame`) or RenderDoc capture, test across representative scenes:
   1. Bright daytime road (e.g., Watopia)
   2. Dense foliage / shaded section (e.g., Watopia Jungle or Titans Grove)
   3. Night / emissive lighting (e.g., Makuri Islands Neokyo)
   4. Non-3D screens (main menu, pause/settings overlay, ride summary)
-- Record GPU pass timings (`GL_TIME_ELAPSED`) in milliseconds at 3840×2160 and note the commit SHA tested.
+- Record GPU pass timings via non-stalling `glQueryCounter(..., GL_TIMESTAMP)` pairs (per Accepted [ADR 0002](../../../docs/adr/0002-gl-interception-and-frame-tracer.md); never `GL_TIME_ELAPSED`, to avoid `0x502` collisions with host queries) in milliseconds at 3840×2160 and note the commit SHA tested.
 
 ## Visual evidence and privacy scrubbing
 
