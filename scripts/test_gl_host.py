@@ -54,6 +54,15 @@ MODES = {
 
 
 @dataclass(frozen=True)
+class KnownFailure:
+    """A defect that is tracked elsewhere. Any other symptom still fails."""
+
+    check: str
+    symptom: str
+    issue: str
+
+
+@dataclass(frozen=True)
 class Case:
     name: str
     scene: str
@@ -64,12 +73,15 @@ class Case:
     mesa_env: dict[str, str] = field(default_factory=dict)
     # The trace must hold the image presented by frame 2.
     presents: bool = True
-    # Known defect: (check, issue). The case then fails if the check passes.
-    known_failure: tuple[str, str] | None = None
+    # An extension that must be missing for the case to mean anything.
+    without_extension: str | None = None
+    # The case fails when its known failure stops happening.
+    known_failure: KnownFailure | None = None
 
 
 GL33 = {"MESA_GL_VERSION_OVERRIDE": "3.3COMPAT"}
-NO_DSA = {**GL33, "MESA_EXTENSION_OVERRIDE": "-GL_ARB_direct_state_access"}
+DSA = "GL_ARB_direct_state_access"
+NO_DSA = {**GL33, "MESA_EXTENSION_OVERRIDE": f"-{DSA}"}
 
 CASES = [
     Case("window", "window"),
@@ -81,19 +93,19 @@ CASES = [
     Case(
         "twenty-targets-then-leave",
         "many_leave",
-        known_failure=("final_image", "#32 item 5"),
+        known_failure=KnownFailure("final_image", "was not sampled", "#32 item 5"),
     ),
     Case(
         "twenty-targets-deleted-binding",
         "many_deleted",
-        known_failure=("final_image", "#32 item 5"),
+        known_failure=KnownFailure("final_image", "was not sampled", "#32 item 5"),
     ),
     # An FBO stays bound at the swap, so the tracer's GL_DOUBLEBUFFER query
     # describes that FBO, and the tracer reads the front buffer.
     Case(
         "fifteen-draws-then-named-blit",
         "named_blit",
-        known_failure=("final_image", "#32, wrong buffer read while an FBO is bound"),
+        known_failure=KnownFailure("final_image", "maximum of 0.0,", "#32, front buffer read while an FBO is bound"),
     ),
     Case("delete-bound-fbo", "delete_bound", profile=CORE),
     Case("split-read-and-draw-fbo", "split"),
@@ -106,7 +118,14 @@ CASES = [
     Case("forward-compatible-3.1", "fbo", (3, 1), 0, FORWARD_COMPATIBLE, {"MESA_GL_VERSION_OVERRIDE": "3.1"}),
     Case("array-layer-3.3", "array", (3, 3), mesa_env=GL33),
     Case("cube-face-3.3", "cube", (3, 3), mesa_env=GL33),
-    Case("cube-face-without-dsa", "cube", (3, 3), mesa_env=NO_DSA),
+    Case("cube-face-without-dsa", "cube", (3, 3), mesa_env=NO_DSA, without_extension=DSA),
+    # The third corner is reported as the center.
+    Case(
+        "depth-samples",
+        "depth",
+        presents=False,
+        known_failure=KnownFailure("depth_samples", "center is 0.3,", "review finding A1 on #37"),
+    ),
 ]
 
 # --------------------------------------------------------------------------
@@ -145,9 +164,12 @@ EXPORTS = {
     "glReadPixels": (None, INT, INT, INT, INT, UINT, UINT, PTR),
     "glPixelStorei": (None, UINT, INT),
     "glPixelTransferf": (None, UINT, FLOAT),
+    "glDrawBuffer": (None, UINT),
+    "glClearDepth": (None, c.c_double),
 }
 MODERN = {
     "wglCreateContextAttribsARB": (PTR, PTR, PTR, PTR),
+    "glGetStringi": (c.c_char_p, UINT, UINT),
     "glCreateShader": (UINT, UINT),
     "glShaderSource": (None, UINT, INT, PTR, PTR),
     "glCompileShader": (None, UINT),
@@ -170,6 +192,7 @@ MODERN = {
     "glBlitNamedFramebuffer": (None, UINT, UINT, *[INT] * 8, UINT, UINT),
     "glGenRenderbuffers": (None, INT, PTR),
     "glBindRenderbuffer": (None, UINT, UINT),
+    "glRenderbufferStorage": (None, UINT, UINT, INT, INT),
     "glRenderbufferStorageMultisample": (None, UINT, INT, UINT, INT, INT),
     "glFramebufferRenderbuffer": (None, UINT, UINT, UINT, UINT),
     "glTexImage3D": (None, UINT, INT, INT, INT, INT, INT, INT, UINT, UINT, PTR),
@@ -317,6 +340,13 @@ class Host:
         self.profile = self.ints(0x9126)[0] if self.version >= (3, 2) else CORE
         if self.case.profile and self.profile != self.case.profile:
             raise RuntimeError(f"wrong profile: {self.profile}")
+        if self.case.without_extension:
+            count = self.ints(0x821D)[0]  # GL_NUM_EXTENSIONS
+            names = {self.glGetStringi(0x1F03, index).decode() for index in range(count)}
+            if not names:
+                raise RuntimeError("the driver lists no extensions")
+            if self.case.without_extension in names:
+                raise Unavailable(f"the driver still exposes {self.case.without_extension}")
 
     def _create_program(self) -> None:
         glsl = "#version 330 core\n" if self.version >= (3, 3) else "#version 140\n"
@@ -694,6 +724,35 @@ def scene_overlay_swap(h: Host):
     yield
 
 
+# Lower left, lower right, upper left, upper right, center: all different.
+DEPTHS = {(0, 0): 0.1, (SIZE - 1, 0): 0.2, (0, SIZE - 1): 0.3, (SIZE - 1, SIZE - 1): 0.4, (SIZE // 2, SIZE // 2): 0.9}
+
+
+def scene_depth(h: Host):
+    buffer = h.gen(h.glGenRenderbuffers)
+    h.glBindRenderbuffer(0x8D41, buffer)
+    h.glRenderbufferStorage(0x8D41, 0x81A6, SIZE, SIZE)  # GL_DEPTH_COMPONENT24
+    h.fbo()
+    h.glFramebufferRenderbuffer(FB, 0x8D00, 0x8D41, buffer)
+    h.glDrawBuffer(0)
+    h.glReadBuffer(0)
+    h.require_complete()
+    yield
+    h.glEnable(0x0C11)
+    for (x, y), depth in DEPTHS.items():
+        h.glScissor(x, y, 1, 1)
+        h.glClearDepth(depth)
+        h.glClear(0x0100)
+    h.glDisable(0x0C11)
+    h.glDrawArrays(4, 0, 0)  # Marks the target as drawn without changing it.
+    yield
+    for (x, y), depth in DEPTHS.items():
+        value = FLOAT(-1)
+        h.glReadPixels(x, y, 1, 1, 0x1902, 0x1406, c.byref(value))
+        if abs(value.value - depth) > 1e-4:
+            h.expectation_errors.append(f"depth at {x},{y}: got {value.value}, wrote {depth}")
+
+
 def scene_array(h: Host):
     texture = h.gen(h.glGenTextures)
     h.glBindTexture(TEX_ARRAY, texture)
@@ -744,6 +803,9 @@ def damage(h: Host, kind: str) -> None:
         time.sleep(3600)
 
 
+LATE_EXIT_CODE = 17
+
+
 def child_main(argv: list[str]) -> int:
     dll, case_name, fault = argv
     case = next(case for case in CASES if case.name == case_name)
@@ -759,7 +821,7 @@ def child_main(argv: list[str]) -> int:
             damage(host, fault)
         host.checkpoint("before swap 2")
         host.present("swap 2")
-        if fault not in ("none", "pixels"):
+        if fault not in ("none", "pixels", "late_exit"):
             damage(host, fault)
         host.checkpoint("after swap 2")
         next(frames, None)
@@ -779,6 +841,8 @@ def child_main(argv: list[str]) -> int:
     except Exception as error:  # noqa: BLE001 - reported by the parent
         result["exception"] = f"{type(error).__name__}: {error}"
     print(RESULT_PREFIX + json.dumps(result), flush=True)
+    if fault == "late_exit":  # Self-test only: die after a valid result.
+        os._exit(LATE_EXIT_CODE)
     return 0
 
 
@@ -823,10 +887,15 @@ def run_child(options: Options, case: Case, mode: str, fault: str = "none") -> d
         )
     except subprocess.TimeoutExpired:
         return {"exception": f"no result after {options.child_timeout:g} s"}
-    line = next((x for x in process.stdout.splitlines() if x.startswith(RESULT_PREFIX)), None)
-    if line is None:
-        return {"exception": f"crashed with exit code {process.returncode}: {process.stderr.strip()[-300:]}"}
-    result = json.loads(line[len(RESULT_PREFIX) :])
+    # A process can print its result and still die while the DLL unloads.
+    if process.returncode != 0:
+        return {"exception": f"exited with code {process.returncode}: {process.stderr.strip()[-300:]}"}
+    lines = [x[len(RESULT_PREFIX) :] for x in process.stdout.splitlines() if x.startswith(RESULT_PREFIX)]
+    try:
+        (line,) = lines
+        result = json.loads(line)
+    except ValueError:
+        return {"exception": f"expected one valid result, got {len(lines)}: {process.stderr.strip()[-300:]}"}
     traces = sorted(case_dir.glob("rtzwift-frame-trace-*.txt"))
     result["traces"] = [path.read_text(encoding="utf-8", errors="replace") for path in traces]
     log = case_dir / "rtzwift.log"
@@ -860,6 +929,19 @@ def final_image_problem(trace: str, present_max: float) -> str | None:
     return None
 
 
+def depth_problem(trace: str) -> str | None:
+    stats = re.search(r"depth_stats=Some\(DepthStats \{.*?center: ([\d.]+), corners: \[([\d., ]+)\]", trace)
+    if stats is None:
+        return "the trace has no depth samples"
+    *corners, center = DEPTHS.values()
+    actual_corners = [float(x) for x in stats[2].split(",")]
+    if len(actual_corners) != 4 or any(abs(a - e) > 1e-3 for a, e in zip(actual_corners, corners)):
+        return f"corners are {actual_corners}, wrote {corners}"
+    if abs(float(stats[1]) - center) > 1e-3:
+        return f"center is {float(stats[1]):.4g}, wrote {center}"
+    return None
+
+
 def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | None) -> dict[str, str]:
     """Return failed checks as {check: detail}."""
     if "exception" in result:
@@ -888,6 +970,8 @@ def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | 
             failed["trace_file"] = "the trace is truncated"
         elif case.presents and (problem := final_image_problem(result["traces"][0], result["present_max"])):
             failed["final_image"] = problem
+        elif case.scene == "depth" and (problem := depth_problem(result["traces"][0])):
+            failed["depth_samples"] = problem
     return failed
 
 
@@ -903,31 +987,33 @@ def judge_stock(stock: dict) -> str | None:
 
 
 def judge_case(case: Case, results: dict[str, dict], expected_sha: str | None) -> dict:
+    """`status` says what was found, `not_checked` what could not be looked at."""
     stock = results["stock"]
-    report: dict = {"case": case.name, "status": "passed", "failures": [], "notes": []}
+    report: dict = {"case": case.name, "status": "passed", "failures": [], "known_failures": [], "not_checked": []}
     if "unavailable" in stock:
-        return {**report, "status": "unavailable", "notes": [stock["unavailable"]]}
+        return {**report, "status": "unavailable", "not_checked": [f"all: {stock['unavailable']}"]}
     report.update(version=stock.get("version"), renderer=stock.get("renderer"))
     if problem := judge_stock(stock):
         return {**report, "status": "failed", "failures": [{"mode": "stock", "check": "reference", "detail": problem}]}
-    if not stock["window_readable"]:
-        report["notes"].append("window pixels could not be read, so they were not compared")
-    known_seen = False
+    known = case.known_failure
     for mode in list(MODES)[1:]:
-        for check, detail in judge(case, mode, results[mode], stock, expected_sha).items():
-            if case.known_failure and mode == "trace" and check == case.known_failure[0]:
-                known_seen = True
-                report["notes"].append(f"known failure ({case.known_failure[1]}): {detail}")
+        result = results[mode]
+        if not (stock["window_readable"] and result.get("window_readable", True)):
+            report["not_checked"].append(f"{mode}: window pixels could not be read")
+        for check, detail in judge(case, mode, result, stock, expected_sha).items():
+            entry = {"mode": mode, "check": check, "detail": detail}
+            if known and mode == "trace" and check == known.check and known.symptom in detail:
+                report["known_failures"].append({**entry, "issue": known.issue})
             else:
-                report["failures"].append({"mode": mode, "check": check, "detail": detail})
-    if case.known_failure and not known_seen:
-        detail = f"passes now: remove its known_failure marker ({case.known_failure[1]})"
-        report["failures"].append({"mode": "trace", "check": case.known_failure[0], "detail": detail})
+                report["failures"].append(entry)
+    if known and not report["known_failures"] and not any(f["check"] == known.check for f in report["failures"]):
+        detail = f"passes now: remove its known_failure marker ({known.issue})"
+        report["failures"].append({"mode": "trace", "check": known.check, "detail": detail})
     if report["failures"]:
         report["status"] = "failed"
-    elif known_seen:
+    elif report["known_failures"]:
         report["status"] = "known_failure"
-    elif not stock["window_readable"]:
+    elif report["not_checked"]:
         report["status"] = "partial"
     return report
 
@@ -945,8 +1031,10 @@ def run_suite(options: Options, cases: list[Case], jobs: int, expected_sha: str 
             print(f"{report['status'].upper():14}{case.name}", flush=True)
             for failure in report["failures"]:
                 print(f"    {failure['mode']}/{failure['check']}: {failure['detail']}")
-            for note in report["notes"]:
-                print(f"    {note}")
+            for known in report["known_failures"]:
+                print(f"    known failure ({known['issue']}): {known['detail']}")
+            for gap in report["not_checked"]:
+                print(f"    not checked: {gap}")
     return reports
 
 
@@ -957,6 +1045,7 @@ SELF_TEST = {
     "pixels": "pixels",
     "crash": "survives",
     "hang": "survives",
+    "late_exit": "survives",
     "none": None,
 }
 
@@ -987,7 +1076,37 @@ def self_test(options: Options, jobs: int) -> int:
             caught = check in failed if check else not failed
             problems += not caught
             print(f"{'PASSED' if caught else 'FAILED':14}self-test {fault}: {failed or 'no failure reported'}")
+        # The reference run must be held to the same rule.
+        late_stock = judge_stock(run_child(options, case, "stock", "late_exit"))
+        problems += late_stock is None
+        print(f"{'FAILED' if late_stock is None else 'PASSED':14}self-test late_exit in stock: {late_stock}")
+    problems += not judge_self_test()
     return 1 if problems else 0
+
+
+def judge_self_test() -> bool:
+    """A known failure must hide neither missing coverage nor another symptom."""
+    known = KnownFailure("final_image", "was not sampled", "self-test")
+    case = Case("self-test", "window", known_failure=known)
+    child = {"errors": [], "expectation_errors": [], "pixels": {}, "state": {}, "log": None, "traces": []}
+    child.update(window_readable=False, present_max=200)
+    stats = "seq=1 reason=BeforePresent fbo=0 color_stats=Some(ColorStats { max: 0.0 })"
+
+    def report(trace: str) -> dict:
+        results = {mode: dict(child) for mode in MODES}
+        results["trace"]["traces"] = [f"truncated=false\n{trace}\n"]
+        return judge_case(case, results, None)
+
+    expected = report("")
+    other = report(stats)
+    verdicts = {
+        "known failure keeps missing coverage visible": expected["status"] == "known_failure"
+        and len(expected["not_checked"]) == len(MODES) - 1,
+        "known failure with another symptom fails": other["status"] == "failed",
+    }
+    for name, passed in verdicts.items():
+        print(f"{'PASSED' if passed else 'FAILED':14}self-test {name}")
+    return all(verdicts.values())
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1042,7 +1161,7 @@ def main(argv: list[str]) -> int:
     problems = []
     if args.expect_renderer and not (renderers and all(args.expect_renderer in name for name in renderers)):
         problems.append(f"expected renderer {args.expect_renderer!r}, got {renderers}")
-    incomplete = counts["partial"] + counts["unavailable"]
+    incomplete = sum(bool(report["not_checked"]) for report in reports)
     if args.require_all and incomplete:
         problems.append(f"{incomplete} case(s) did not run completely")
     if counts["failed"] or problems:
@@ -1067,6 +1186,8 @@ def main(argv: list[str]) -> int:
             "renderers": renderers,
             "seconds": round(time.monotonic() - started, 1),
             "counts": counts,
+            "coverage": "partial" if incomplete else "complete",
+            "incomplete_cases": incomplete,
             "problems": problems,
             "cases": reports,
         }
