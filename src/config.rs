@@ -411,6 +411,58 @@ secret_key = \"top_secret_value\"
         }
     }
 
+    /// Exact warning text for each kind of mistake. These lines reach the log,
+    /// so a refactor of the parser must not change them.
+    #[test]
+    fn warning_texts_are_exact() {
+        const NO_ENABLED: &str = "enabled is missing or not true/false; rtZwift is disabled";
+        const BAD_LEVEL: &str = "log_level is invalid; using the default";
+        const BAD_INTERVAL: &str = "swap_log_interval is invalid; using the default";
+        const BAD_HOTKEY: &str = "trace_hotkey is invalid; hotkey disabled";
+        const BAD_FRAME: &str = "trace_on_frame is invalid; frame trace disabled";
+        const UNKNOWN: &str = "unknown setting ignored";
+
+        for (input, expected) in [
+            ("", &[NO_ENABLED][..]),
+            ("enabled = 1", &[NO_ENABLED]),
+            ("enabled = \"true\"", &[NO_ENABLED]),
+            ("enabled = true\nlog_level = \"INFO\"", &[BAD_LEVEL]),
+            ("enabled = true\nlog_level = \"trace\"", &[BAD_LEVEL]),
+            ("enabled = true\nlog_level = 3", &[BAD_LEVEL]),
+            ("enabled = true\nswap_log_interval = -1", &[BAD_INTERVAL]),
+            ("enabled = true\nswap_log_interval = 1.0", &[BAD_INTERVAL]),
+            ("enabled = true\nswap_log_interval = \"5\"", &[BAD_INTERVAL]),
+            ("enabled = true\ntrace_hotkey = \"F25\"", &[BAD_HOTKEY]),
+            ("enabled = true\ntrace_hotkey = 9", &[BAD_HOTKEY]),
+            ("enabled = true\ntrace_on_frame = -1", &[BAD_FRAME]),
+            ("enabled = true\ntrace_on_frame = 1979-05-27", &[BAD_FRAME]),
+            ("enabled = true\na = 1\nb = 2\n[c]\nd = 3", &[UNKNOWN]),
+            ("enabled = true\nEnabled = true", &[UNKNOWN]),
+            // The order is fixed, whatever the order in the file.
+            (
+                "x = 1\ntrace_on_frame = -1\ntrace_hotkey = 9\nswap_log_interval = -1\nlog_level = 3",
+                &[NO_ENABLED, BAD_LEVEL, BAD_INTERVAL, BAD_HOTKEY, BAD_FRAME, UNKNOWN],
+            ),
+        ] {
+            let loaded = parse_config_str(input);
+            assert_eq!(
+                loaded.warning,
+                Some(format!("config.toml: {}", expected.join("; "))),
+                "for {input:?}"
+            );
+        }
+
+        for input in ["enabled = ", "enabled = true\nenabled = true", "= 1", "[a"] {
+            let loaded = parse_config_str(input);
+            assert_eq!(
+                loaded.warning.as_deref(),
+                Some("config.toml is not valid TOML; rtZwift is disabled"),
+                "for {input:?}"
+            );
+            assert_eq!(loaded.config, Config::default());
+        }
+    }
+
     #[test]
     fn utf16_config_file_fails_closed_without_leaking_path() {
         let cfg_path = temp_path("utf16.toml");
