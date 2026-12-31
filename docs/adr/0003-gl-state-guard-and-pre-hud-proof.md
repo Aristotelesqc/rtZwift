@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-31
 - **Related issues:** #1, #3, #27, #29
-- **Amends:** [ADR 0002 §6](0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals), only its expectation that this ADR incorporates clean-stock #3 findings (see §7). Everything else in [ADR 0001](0001-export-forwarding.md) and ADR 0002 stays in force.
+- **Amends:** [ADR 0002 §6](0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals), in two places: its expectation that this ADR incorporates clean-stock #3 findings (§7), and its choice of Linux with Wine as the software OpenGL platform (§5). Everything else in [ADR 0001](0001-export-forwarding.md) and ADR 0002 stays in force.
 
 ## Context
 
@@ -116,13 +116,16 @@ Levels are those of [the hybrid development guide](../agents/hybrid-development.
 | Tier | Proves | Role for PR 2b |
 | :--- | :--- | :--- |
 | Rust mocks, Windows CI on GDI 1.1 (below level A) | Skip order, once-per-frame latch, restore on panic, export forwarding | Required in CI |
-| Level A, software: Linux, Wine, Mesa llvmpipe 4.5 Compatibility | Hostile-state restoration, skip cases, `identity` at 1x and 4x, `tint` with a synthetic HUD, on that driver | Required in CI |
+| Level A, software: the CI-built MSVC DLL on Mesa llvmpipe, OpenGL 4.5 Compatibility or later, on Windows first | Hostile-state restoration, skip cases, `identity` at 1x and 4x, `tint` with a synthetic HUD, on that driver | Required in CI |
 | Level A, native: Windows OpenGL 4.6 Compatibility test host | The same tests on a real GPU driver | One recorded run on the final commit |
 | Level B: Zwift without riding (Just Watch) | The Zwift predicate, in-frame parity, unchanged HUD | Not required for PR 2b; required for the Zwift predicate |
 | Level C: ride and human review | Remaining ride-specific behavior and visual acceptance | Closes #3 where level B is not enough |
 
-- **One host for both level A tiers.** The same source and cases run under Wine and on Windows. #29 owns its design. `scripts/mock_gl46_host.py` in ADR 0002 is a placeholder name: this host uses real OpenGL and is not a mock.
-- **Binary under test.** The Linux job loads the MSVC `+crt-static` DLL that the Windows job built from the same commit. This has not been tried. If Wine cannot run it, the job builds the GNU target from that commit and its report says so, because that is not the shipped binary.
+- **Software platform (amends ADR 0002 §6).** The preferred platform is a separate Windows CI job where Microsoft's `opengl32.dll` loads Mesa as its installable driver. It tests the shipped MSVC `+crt-static` DLL through the same Microsoft layer that a real driver uses. ADR 0002 planned Linux with Wine instead. That route becomes the fallback, and stays available for local runs.
+- **The Windows route has not been tried.** #29 first checks that it provides an OpenGL 4.5 Compatibility context on a CI runner. If it does not, the required job moves to Linux with Wine and Mesa, without a new ADR.
+- **Third-party Mesa build.** The Windows job pins one Mesa package version and verifies its SHA-256 before use. It has read-only permissions, and is separate from the job that publishes the DLL and from the existing GDI 1.1 checks.
+- **One host for both level A tiers.** The same source and cases run in CI and on the development PC. #29 owns its design and name. `scripts/mock_gl46_host.py` in ADR 0002 is a placeholder: this host uses real OpenGL and is not a mock.
+- **Binary under test.** The software job loads the MSVC DLL that CI built from the same commit. In the Linux fallback, loading that DLL under Wine has not been tried either. If Wine cannot run it, the job builds the GNU target from that commit and its report says so, because that is not the shipped binary.
 - **Every guard entry has a negative control.** The test must fail when that entry is removed, or the entry is recorded as defensive for that driver.
 - **Honest results.** A job that cannot create its context fails. It never reports a skipped suite as passed.
 - **Zwift runs** keep needing the owner's approval for each run (AGENTS.md).
@@ -131,7 +134,7 @@ Levels are those of [the hybrid development guide](../agents/hybrid-development.
 
 Depth capture and MSAA depth resolve, the lighting pass pipeline (#4), and any Zwift-specific trigger stay out of this ADR. Performance targets do not change.
 
-### 7. Amendment to ADR 0002 §6, and what stays provisional
+### 7. Accepting before the captures, and what stays provisional
 
 ADR 0002 §6 describes this ADR as "incorporating clean-stock #3 findings". **That expectation is replaced:** this ADR can be accepted before those findings exist, and the choices below remain provisional until they do.
 
@@ -143,11 +146,12 @@ ADR 0002 §6 describes this ADR as "incorporating clean-stock #3 findings". **Th
 | Number of qualifying frames, initially 3 | Boundary stability in loading, menus, and camera changes |
 | Whether Zwift reuses the modified image later, which would accumulate a tint | The ordered trace after the boundary |
 | CPU cost of the guard's queries on a hardware driver | Native level A run, then Zwift |
+| Whether the software job runs on Windows or on the Linux fallback | The first CI trial in #29 |
 | Which vendor extension states need guarding rather than skipping | Extensions exposed by tested drivers |
 
 The rest is firm: state restoration, fail-closed skipping, no error draining, per-sample handling, one prospective pass per frame, and no injection in Zwift without an accepted predicate.
 
-When #3 findings arrive, `docs/frame-anatomy.md` records the answer to each row. A finding that confirms a row needs no ADR. One that contradicts a rule here needs an amending ADR.
+`docs/frame-anatomy.md` records the answer to each row about Zwift when #3 findings arrive. Pull requests record the others. A finding that confirms a row needs no ADR. One that contradicts a rule here needs an amending ADR.
 
 ## Consequences
 
@@ -162,7 +166,7 @@ When #3 findings arrive, `docs/frame-anatomy.md` records the answer to each row.
 
 - The guard issues several dozen OpenGL queries per injected frame. Some drivers may stall on them, and the cost is unmeasured on hardware.
 - Fail-closed rules can make the effect unavailable in some scenes, or flicker if a boundary is unstable.
-- CI gains a Linux job that depends on Wine and Mesa.
+- CI gains a job that depends on a third-party Mesa build, or on Wine and Mesa in the fallback. A failure of those tools can hold up an unrelated pull request.
 - Accepting this before the captures means some provisional rows may need an amendment.
 
 ## Alternatives considered
@@ -186,5 +190,8 @@ When #3 findings arrive, `docs/frame-anatomy.md` records the answer to each row.
    - *Pros:* No proof code in the release DLL.
    - *Cons:* The tested binary would differ from the deployed one, for code that is off by default.
 7. **Make the software OpenGL job informational, or drop the native run:**
-   - *Pros:* No pull request waits for Wine, or for the development PC.
+   - *Pros:* No pull request waits for a test tool, or for the development PC.
    - *Cons:* An ignored failure protects nothing, and a software driver alone cannot represent a GPU driver.
+8. **Keep Linux with Wine as the first choice for the software job (ADR 0002 §6):**
+   - *Pros:* Mesa and Wine come from distribution packages, and OpenGL 4.5 Compatibility already works there.
+   - *Cons:* Wine replaces Microsoft's `opengl32.dll`, so a failure can come from Wine, and the shipped DLL may not load.
