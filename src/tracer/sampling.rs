@@ -126,12 +126,22 @@ impl FrameTracer {
         } else {
             MAX_SAMPLES_PER_TRACE - 1
         };
-        if self.samples.len() >= limit || backend.is_compiling_display_list() {
+        // Ask the driver first: deleting the bound FBO rebinds 0 without a hooked call.
+        let snap = backend.snapshot_state();
+        self.current_draw_fbo = snap.draw_fbo;
+        let compiling = backend.is_compiling_display_list();
+        if self.samples.len() >= limit || compiling {
+            if !compiling && snap.draw_fbo == 0 {
+                // Framebuffer 0 may still be presented: keep it for the reserved slot.
+                self.written_fbos.insert(0);
+                if reason == SampleReason::BeforeFboSwitch {
+                    // Its content is intact, so it is only postponed, not skipped.
+                    return;
+                }
+            }
             self.skipped_samples = self.skipped_samples.saturating_add(1);
             return;
         }
-        let snap = backend.snapshot_state();
-        self.current_draw_fbo = snap.draw_fbo;
         self.sample_target_with_snapshot(snap.draw_fbo, reason, &snap, backend);
     }
 

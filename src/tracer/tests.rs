@@ -1436,3 +1436,55 @@ fn debug_labels_are_opaque_in_trace_file() {
         assert!(!trace.contains(canary));
     }
 }
+
+#[test]
+fn presented_image_survives_fbo_switch_after_sample_limit() {
+    const DRAW: EventKind = EventKind::DrawArrays {
+        mode: 4,
+        first: 0,
+        count: 3,
+    };
+    let scope = PresentScope {
+        hglrc: 0x1,
+        hwnd: 0x2,
+    };
+    let offscreen = MAX_SAMPLES_PER_TRACE as u32 - 1;
+
+    // `deleted_fbo`: the host deletes its bound FBO, so the driver falls back to
+    // framebuffer 0 without any bind call and the tracer's own value is stale.
+    // `cleared`: framebuffer 0 is cleared and redrawn after the limit is reached.
+    for (deleted_fbo, cleared) in [(false, false), (true, false), (false, true)] {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(2, &mut backend);
+        for fbo in 1..=offscreen {
+            tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, &mut backend);
+            backend.snapshot.draw_fbo = fbo;
+            tracer.on_draw(DRAW, &mut backend);
+        }
+
+        let bound = if deleted_fbo { 77 } else { 0 };
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, bound, &mut backend);
+        backend.snapshot.draw_fbo = 0;
+        tracer.on_draw(DRAW, &mut backend);
+        if cleared {
+            tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+            tracer.on_draw(DRAW, &mut backend);
+        }
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 1, &mut backend);
+        backend.snapshot.draw_fbo = 1;
+        tracer.prepare_present_sample(scope, &mut backend);
+
+        let done = tracer.finalize(CoverageReport::default());
+        let last = done.samples.last().expect("samples");
+        let case = format!("deleted_fbo={deleted_fbo} cleared={cleared}");
+        assert_eq!(done.samples.len(), MAX_SAMPLES_PER_TRACE, "{case}");
+        assert_eq!(
+            (last.fbo, last.reason),
+            (0, SampleReason::BeforePresent),
+            "{case}"
+        );
+        // Only the image erased by the clear is really lost.
+        assert_eq!(done.skipped_samples, u32::from(cleared), "{case}");
+    }
+}
