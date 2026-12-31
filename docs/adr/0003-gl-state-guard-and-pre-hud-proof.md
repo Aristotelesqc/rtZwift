@@ -1,0 +1,190 @@
+# ADR 0003: OpenGL State Guard, Fail-Closed Injection, and Pre-HUD Proof Passes
+
+- **Status:** Proposed
+- **Date:** 2026-12-31
+- **Related issues:** #1, #3, #27, #29
+- **Amends:** [ADR 0002 §6](0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals), only its expectation that this ADR incorporates clean-stock #3 findings (see §7). Everything else in [ADR 0001](0001-export-forwarding.md) and ADR 0002 stays in force.
+
+## Context
+
+PR 2b (#3) is the first change that draws inside the host's frame. ADR 0002 §6 defers to this document the state guard, the skip rules, the pre-HUD boundary, the `identity` and `tint` proofs, and the verification tiers.
+
+It also expects this document to use findings from clean Zwift captures. None exist yet, and native sessions depend on the owner's availability. Most of the decision does not need them: how to leave OpenGL untouched, when to refuse to draw, and how to prove both are properties of OpenGL. Only the place where Zwift switches from the 3D scene to its HUD, and the shape of its render targets, must be observed in Zwift. This ADR therefore separates **firm** rules from **provisional** choices (§7).
+
+### Behavior reproduced for this ADR
+
+These cases ran on Mesa 25.2.8 llvmpipe, OpenGL 4.5 Compatibility, with stand-alone C probes. They are level A evidence for that software driver only. They extend the list in ADR 0002 §6, which does not cover them unless noted.
+
+| Case | Result |
+| :--- | :--- |
+| The host deletes its current program, then the proxy binds its own and restores | `GL_INVALID_VALUE`; the host's program is destroyed |
+| A sharing context deleted the texture still bound here, then the proxy rebinds it by name | No error; an empty texture replaces the original |
+| `GL_MULTISAMPLE` disabled during a per-sample draw | All four samples receive the value of sample 0 |
+| `glBeginConditionalRender` compiled in a display list | `glCallList` starts conditional rendering, and no begin hook sees it |
+| A proxy FBO keeps a scene texture attached after the host deletes it | The old storage stays alive; a new texture can reuse the name, and the FBO still reports itself complete |
+| sRGB scene copied to an sRGB scratch texture and drawn back with `GL_FRAMEBUFFER_SRGB` off | Every texel changes; an `RGBA8` scratch texture changes none |
+| `glPushAttrib(GL_ALL_ATTRIB_BITS)` / `glPopAttrib` | Does not restore the program, VAO, sampler, FBO, or `GL_RASTERIZER_DISCARD`; the stack holds 16 levels |
+| Compatibility-only queries (`GL_ALPHA_TEST`, `GL_CLAMP_FRAGMENT_COLOR`) in a Core context | `GL_INVALID_ENUM`, left queued for the host |
+| Host query open during a proxy draw (`GL_SAMPLES_PASSED`, `GL_PRIMITIVES_GENERATED`, shader invocations) | The result changes; `glGetQueryiv(..., GL_CURRENT_QUERY)` detects each one (ADR 0002) |
+
+A prototype of the §1 baseline was then run with every listed state set to a hostile value at once. The guarded pass wrote every sample correctly at 1x and 4x, and none of 302 recorded state values changed. The same pass without the guard wrote no correct sample.
+
+## Decision
+
+### 1. `GLStateGuard`: a known baseline, restored exactly
+
+`GLStateGuard` is an RAII guard around every injected pass. It saves host state, sets the baseline below, and restores on drop, including when a panic unwinds inside `catch_unwind` (ADR 0002 §1).
+
+**Invariant:** a pass may depend on or change a state only if this table covers it. A new pass that needs another state extends the guard and its hostile-state test in the same pull request. That does not require a new ADR.
+
+| State | Value inside the guard |
+| :--- | :--- |
+| Draw and read framebuffer bindings | Proxy-owned FBO, or framebuffer `0` for the §4 default-framebuffer path |
+| Current program | Proxy program. A bound program pipeline is left alone: a current program overrides it |
+| VAO | Proxy-owned empty VAO, never the host's VAO `0` |
+| Active texture unit; `GL_TEXTURE_2D`, `GL_TEXTURE_2D_MULTISAMPLE`, and sampler bindings of each unit used | Unit 0 upward, no sampler object |
+| Viewport, scissor enable, blend enable, and color mask at **index 0** | Full target, off, off, as the pass requires |
+| Depth test, stencil test, face culling, color logic op, rasterizer discard, depth clamp, primitive restart (both forms), dither | Off |
+| Polygon mode, front and back read as two values | `GL_FILL` |
+| Polygon smooth; user clip distances `0..GL_MAX_CLIP_DISTANCES` | Off |
+| `GL_MULTISAMPLE` | **On** |
+| Sample mask, sample coverage, alpha-to-coverage, alpha-to-one, sample shading | Off |
+| `GL_FRAMEBUFFER_SRGB` | Off, unless a later pass states otherwise |
+| Clip control origin and depth mode | `GL_LOWER_LEFT`, `GL_NEGATIVE_ONE_TO_ONE` |
+| Compatibility only: alpha test, polygon stipple, `GL_CLAMP_FRAGMENT_COLOR` | Off, off, `GL_FALSE` |
+| `GL_QUERY_BUFFER_BINDING` when reading timings; `GL_PIXEL_UNPACK_BUFFER_BINDING` and unpack parameters when uploading; pack and transfer state when reading back | As ADR 0002 §4 requires |
+
+The scissor box, depth mask, and blend, depth, and stencil functions are not touched: with their tests off, they have no effect on the pass.
+
+Rules:
+
+- **Write indexed state at index 0 only** (`glViewportIndexed*`, `glDisablei`, `glColorMaski`). The non-indexed calls overwrite every index.
+- **Select the table by context profile.** Compatibility-only state is never queried in a Core or forward-compatible context.
+- **Never change a host-owned object.** Draw-buffer lists, read buffers, attachments, and texture parameters of host objects are not modified. Writes reach the scene through a proxy-owned FBO that attaches only the scene color image. This also protects the other attachments of a multi-target host FBO.
+- **Hold no host object between passes.** Attach the scene image for the pass, then detach it. Cache names only as keys, and validate them against the queried size, format, and sample count each time.
+- **Proxy calls use the resolved driver pointers**, so they never enter the proxy's own hooks. The proxy pushes no debug groups.
+- **Never drain `glGetError()`** (ADR 0002 §4). The proxy validates its calls first. `GL_OUT_OF_MEMORY` while allocating a proxy texture cannot be ruled out this way and remains a known limit.
+
+### 2. Fail-closed skipping
+
+All checks run before the first state write. If one fails, the proxy draws nothing for that frame, forwards the host call unchanged, and counts the reason. Each reason is logged once per context, then only counted. Skipping is not configurable.
+
+Skip when any of these holds:
+
+- **Context:** no current context, a context or window other than the presenting pair (§3), a version below 4.5, or a missing entrypoint.
+- **Recording or feedback:** `GL_LIST_INDEX != 0` (Compatibility) or `GL_TRANSFORM_FEEDBACK_ACTIVE`.
+- **Conditional rendering:** active according to the begin/end hooks. OpenGL has no query for it. If a begin or end call arrives while a display list is being compiled, the hooks can no longer know the real state, so injection stays off for that context until it is deleted.
+- **Open host queries** that a draw would alter: `GL_SAMPLES_PASSED`, both `GL_ANY_SAMPLES_PASSED` targets, `GL_PRIMITIVES_GENERATED` (every stream), and pipeline statistics. An open `GL_TIME_ELAPSED` query is allowed and reported: the pass adds to the host's timing but changes no rendering result.
+- **State that cannot be restored by name:** a current program with `GL_DELETE_STATUS` true, or a bound texture or sampler for which `glIsTexture` or `glIsSampler` returns false.
+- **Target:** incomplete framebuffer, no single color image identified, integer or unlisted format, layered image, nonzero mip level, or a sample count the proxy cannot reproduce.
+- **Vendor state:** an enabled extension state that can discard fragments and that the guard does not cover, such as depth bounds or window rectangles, where the driver exposes it.
+
+### 3. Pre-HUD boundary: injectable, prospective, once per frame
+
+- **Mechanism separate from predicate.** A `BoundaryPredicate` receives the ordered events of ADR 0002 hooks and may return one candidate: the target to modify and the event that triggered it. Guard, skip rules, and passes know nothing about Zwift.
+- **Prospective.** The pass runs before the triggering host call is forwarded, and never relies on later events in the frame.
+- **Allowed triggers.** `glBegin`, `glCallList`, and `glCallLists` never trigger a pass (ADR 0002 §1).
+- **Scope.** One presenting `(context, window)` pair, reset only by a successful present of that pair.
+- **Once per frame.** The first valid candidate fires. A later candidate in the same frame is counted, never drawn, and disqualifies the predicate.
+- **Qualification.** Injection starts only after consecutive complete frames with exactly one candidate each. A frame with none or several candidates stops injection until the predicate qualifies again.
+- **Cheap while waiting.** Observing events takes no global lock, allocates nothing, and issues no OpenGL query until a candidate appears.
+
+Two predicates are part of this decision:
+
+- `none`, the default: nothing is ever injected.
+- `test_marker`: fires on a debug group with a reserved rtZwift name, which only the test host emits. The hook compares the label with that name and never records it.
+
+**No Zwift predicate ships with PR 2b.** It needs clean-stock evidence in `docs/frame-anatomy.md` and its own ADR (ADR 0002 §6). Until then, enabling a proof pass in Zwift changes nothing on screen.
+
+### 4. Reversible `identity` and `tint` proofs
+
+- **Settings.** `proof_pass = "off" | "identity" | "tint"` and `boundary = "none" | "test_marker"`. Defaults are `"off"` and `"none"`; invalid values fall back to them. `enabled = false` overrides both. The `proof_active` work bit of ADR 0002 §1 is set only when a proof pass and a boundary are both selected. They ship in the normal release DLL, so the tested binary is the deployed one.
+- **Copy out.** Use `glCopyImageSubData` for texture and renderbuffer scenes: it copies raw bits and ignores scissor and conditional rendering. For framebuffer `0`, use `glBlitFramebuffer` at an equal sample count, inside the guard.
+- **sRGB.** The scratch texture for an sRGB scene uses the linear format of the same layout (`SRGB8_ALPHA8` → `RGBA8`), with `GL_FRAMEBUFFER_SRGB` off. Encoded values then pass through unchanged.
+- **Multisampling.** Read and write per sample with `gl_SampleID`. Never resolve a scene and write it back.
+- **Accepted formats at first:** `RGBA8`, `SRGB8_ALPHA8`, `RGB10_A2`, `R11F_G11F_B10F`, `RGBA16F`, and `RGBA16`. Each needs a passing `identity` test before it is enabled.
+- **`identity`** draws the copy back unchanged. **0-LSB** means that the raw bits of every sample are equal before and after. NaN payloads in float formats may change and are counted separately.
+- **`tint`** mixes a conspicuous color into RGB and leaves alpha unwritten. Nothing persists in the proxy: with the setting off, the pass does not run.
+- **HUD check on the test host.** Opaque HUD pixels must differ by **0 LSB**. Translucent pixels must match `(1 − α)ΔB` within 1 LSB at 8 bits, where `ΔB` is the change of the background.
+- **Parity check in Zwift.** Compare the raw bits of the scene target just before and just after the pass, within one frame and on request. Two separate live frames never match, so they prove nothing. HUD evidence is an ordered trace with no HUD draw before the pass, plus captures of static opaque HUD areas chosen before the test.
+- **Resources and timing.** Sizes come from the queried target (ADR 0002 §4). Programs compile before the predicate can qualify; a failure keeps clean passthrough. GPU time uses `GL_TIMESTAMP` pairs. The CPU time of the guard is recorded separately.
+
+### 5. Verification tiers
+
+Levels are those of [the hybrid development guide](../agents/hybrid-development.md). No tier stands in for a higher one.
+
+| Tier | Proves | Role for PR 2b |
+| :--- | :--- | :--- |
+| Rust mocks, Windows CI on GDI 1.1 (below level A) | Skip order, once-per-frame latch, restore on panic, export forwarding | Required in CI |
+| Level A, software: Linux, Wine, Mesa llvmpipe 4.5 Compatibility | Hostile-state restoration, skip cases, `identity` at 1x and 4x, `tint` with a synthetic HUD, on that driver | Required in CI |
+| Level A, native: Windows OpenGL 4.6 Compatibility test host | The same tests on a real GPU driver | One recorded run on the final commit |
+| Level B: Zwift without riding (Just Watch) | The Zwift predicate, in-frame parity, unchanged HUD | Not required for PR 2b; required for the Zwift predicate |
+| Level C: ride and human review | Remaining ride-specific behavior and visual acceptance | Closes #3 where level B is not enough |
+
+- **One host for both level A tiers.** The same source and cases run under Wine and on Windows. #29 owns its design. `scripts/mock_gl46_host.py` in ADR 0002 is a placeholder name: this host uses real OpenGL and is not a mock.
+- **Binary under test.** The Linux job loads the MSVC `+crt-static` DLL that the Windows job built from the same commit. This has not been tried. If Wine cannot run it, the job builds the GNU target from that commit and its report says so, because that is not the shipped binary.
+- **Every guard entry has a negative control.** The test must fail when that entry is removed, or the entry is recorded as defensive for that driver.
+- **Honest results.** A job that cannot create its context fails. It never reports a skipped suite as passed.
+- **Zwift runs** keep needing the owner's approval for each run (AGENTS.md).
+
+### 6. Scope limits
+
+Depth capture and MSAA depth resolve, the lighting pass pipeline (#4), and any Zwift-specific trigger stay out of this ADR. Performance targets do not change.
+
+### 7. Amendment to ADR 0002 §6, and what stays provisional
+
+ADR 0002 §6 describes this ADR as "incorporating clean-stock #3 findings". **That expectation is replaced:** this ADR can be accepted before those findings exist, and the choices below remain provisional until they do.
+
+| Provisional choice | What would settle it |
+| :--- | :--- |
+| Where Zwift's boundary is, and whether one exists that qualifies | #3 captures across scenes and menus; separate ADR |
+| Whether the scene is a texture, a renderbuffer, or framebuffer `0`, and its format and sample count | The attachment data of the first clean trace |
+| Whether a skip condition is permanently true at the boundary, such as an open host query | Skip counters in Zwift |
+| Number of qualifying frames, initially 3 | Boundary stability in loading, menus, and camera changes |
+| Whether Zwift reuses the modified image later, which would accumulate a tint | The ordered trace after the boundary |
+| CPU cost of the guard's queries on a hardware driver | Native level A run, then Zwift |
+| Which vendor extension states need guarding rather than skipping | Extensions exposed by tested drivers |
+
+The rest is firm: state restoration, fail-closed skipping, no error draining, per-sample handling, one prospective pass per frame, and no injection in Zwift without an accepted predicate.
+
+When #3 findings arrive, `docs/frame-anatomy.md` records the answer to each row. A finding that confirms a row needs no ADR. One that contradicts a rule here needs an amending ADR.
+
+## Consequences
+
+### Positive
+
+- PR 2b can be built and tested remotely now, without Zwift and without risk to the owner's session: the default injects nothing.
+- State bugs are caught on every pull request instead of first appearing in the game.
+- An unknown frame structure, or a Zwift update that changes it, produces stock rendering and a counted reason.
+- The same guard and pass code later serve #4 to #6.
+
+### Negative / Trade-offs
+
+- The guard issues several dozen OpenGL queries per injected frame. Some drivers may stall on them, and the cost is unmeasured on hardware.
+- Fail-closed rules can make the effect unavailable in some scenes, or flicker if a boundary is unstable.
+- CI gains a Linux job that depends on Wine and Mesa.
+- Accepting this before the captures means some provisional rows may need an amendment.
+
+## Alternatives considered
+
+1. **Wait for clean #3 captures before writing or accepting this ADR:**
+   - *Pros:* Fewer provisional rows.
+   - *Cons:* Blocks work that does not depend on Zwift, against the remote-development requirement in AGENTS.md.
+2. **`glPushAttrib` / `glPopAttrib`:**
+   - *Pros:* Two calls.
+   - *Cons:* Misses most modern state, can overflow the host's stack, and does not exist in Core.
+3. **Render in a separate shared context:**
+   - *Pros:* Isolates most context state without a guard.
+   - *Cons:* Two context switches per frame, new synchronization and object-lifetime rules, and a context the host does not expect. Cost not measured. Worth revisiting if the guard proves too slow.
+4. **Shadow all host state from the hooks instead of querying it:**
+   - *Pros:* No queries at the boundary.
+   - *Cons:* Display lists, `glPopAttrib`, and unhooked calls change state unseen, so a wrong value could be restored.
+5. **Ship a best-guess Zwift predicate now:**
+   - *Pros:* Something visible sooner.
+   - *Cons:* The only startup log came from a customized session. A wrong guess tints the HUD or an intermediate image.
+6. **Keep proof passes in a separate test build:**
+   - *Pros:* No proof code in the release DLL.
+   - *Cons:* The tested binary would differ from the deployed one, for code that is off by default.
+7. **Make the software OpenGL job informational, or drop the native run:**
+   - *Pros:* No pull request waits for Wine, or for the development PC.
+   - *Cons:* An ignored failure protects nothing, and a software driver alone cannot represent a GPU driver.
