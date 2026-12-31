@@ -1,0 +1,1078 @@
+#!/usr/bin/env python3
+"""Run the compiled proxy DLL on a real modern OpenGL driver, outside Zwift.
+
+Every case runs in fresh child processes, once per mode:
+
+* stock:    the system opengl32.dll alone (the reference)
+* disabled: the proxy with `enabled = false`
+* idle:     the proxy enabled, with nothing to do
+* trace:    the proxy capturing frame 2
+
+The proxy must leave GL errors, pixels and GL state exactly as stock does, and
+the captured trace must contain the presented image. This is level A evidence
+for the driver it ran on (docs/agents/hybrid-development.md). It proves nothing
+about Zwift. It never installs a driver and never touches Zwift files.
+
+Exit codes: 0 all checks ran and passed, 1 a check failed, 2 invalid usage,
+6 nothing failed but some checks could not run on this driver.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import ctypes as c
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+
+REPORT_VERSION = 1
+SIZE = 64
+CORE, COMPAT = 1, 2
+FORWARD_COMPATIBLE = 2
+CANARY = "RtzCanary"
+RESULT_PREFIX = "RTZ-RESULT "
+MODES = {
+    "stock": None,
+    "disabled": "enabled = false\n",
+    "idle": "enabled = true\n",
+    "trace": "enabled = true\ntrace_on_frame = 2\n",
+}
+
+# --------------------------------------------------------------------------
+# Cases
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    scene: str
+    version: tuple[int, int] = (4, 5)
+    profile: int = COMPAT
+    flags: int = 0
+    # Mesa-only settings. On another driver the case is reported unavailable.
+    mesa_env: dict[str, str] = field(default_factory=dict)
+    # The trace must hold the image presented by frame 2.
+    presents: bool = True
+    # Known defect: (check, issue). The case then fails if the check passes.
+    known_failure: tuple[str, str] | None = None
+
+
+GL33 = {"MESA_GL_VERSION_OVERRIDE": "3.3COMPAT"}
+NO_DSA = {**GL33, "MESA_EXTENSION_OVERRIDE": "-GL_ARB_direct_state_access"}
+
+CASES = [
+    Case("window", "window"),
+    Case("fbo-compatibility", "fbo"),
+    Case("fbo-core", "fbo", profile=CORE),
+    Case("blit-to-window", "blit"),
+    Case("msaa-resolve", "msaa"),
+    Case("twenty-targets", "many"),
+    Case(
+        "twenty-targets-then-leave",
+        "many_leave",
+        known_failure=("final_image", "#32 item 5"),
+    ),
+    Case(
+        "twenty-targets-deleted-binding",
+        "many_deleted",
+        known_failure=("final_image", "#32 item 5"),
+    ),
+    # An FBO stays bound at the swap, so the tracer's GL_DOUBLEBUFFER query
+    # describes that FBO, and the tracer reads the front buffer.
+    Case(
+        "fifteen-draws-then-named-blit",
+        "named_blit",
+        known_failure=("final_image", "#32, wrong buffer read while an FBO is bound"),
+    ),
+    Case("delete-bound-fbo", "delete_bound", profile=CORE),
+    Case("split-read-and-draw-fbo", "split"),
+    Case("display-list", "display_list"),
+    Case("display-list-msaa", "display_list_msaa"),
+    Case("conditional-render", "conditional"),
+    Case("hostile-readback-state", "hostile"),
+    Case("private-labels", "labels"),
+    Case("overlay-plane-swap", "overlay_swap"),
+    Case("forward-compatible-3.1", "fbo", (3, 1), 0, FORWARD_COMPATIBLE, {"MESA_GL_VERSION_OVERRIDE": "3.1"}),
+    Case("array-layer-3.3", "array", (3, 3), mesa_env=GL33),
+    Case("cube-face-3.3", "cube", (3, 3), mesa_env=GL33),
+    Case("cube-face-without-dsa", "cube", (3, 3), mesa_env=NO_DSA),
+]
+
+# --------------------------------------------------------------------------
+# Child process: one scene on one DLL
+# --------------------------------------------------------------------------
+
+UINT, INT, PTR, FLOAT, BYTE = c.c_uint, c.c_int, c.c_void_p, c.c_float, c.c_ubyte
+
+EXPORTS = {
+    "wglCreateContext": (PTR, PTR),
+    "wglMakeCurrent": (INT, PTR, PTR),
+    "wglDeleteContext": (INT, PTR),
+    "wglSwapBuffers": (INT, PTR),
+    "wglSwapLayerBuffers": (INT, PTR, UINT),
+    "wglGetProcAddress": (PTR, c.c_char_p),
+    "glGetError": (UINT,),
+    "glGetString": (c.c_char_p, UINT),
+    "glGetIntegerv": (None, UINT, PTR),
+    "glGetFloatv": (None, UINT, PTR),
+    "glIsEnabled": (BYTE, UINT),
+    "glEnable": (None, UINT),
+    "glDisable": (None, UINT),
+    "glClear": (None, UINT),
+    "glClearColor": (None, FLOAT, FLOAT, FLOAT, FLOAT),
+    "glDrawArrays": (None, UINT, INT, INT),
+    "glViewport": (None, INT, INT, INT, INT),
+    "glScissor": (None, INT, INT, INT, INT),
+    "glGenTextures": (None, INT, PTR),
+    "glBindTexture": (None, UINT, UINT),
+    "glTexImage2D": (None, UINT, INT, INT, INT, INT, INT, UINT, UINT, PTR),
+    "glTexParameteri": (None, UINT, UINT, INT),
+    "glNewList": (None, UINT, UINT),
+    "glEndList": (None,),
+    "glCallList": (None, UINT),
+    "glReadBuffer": (None, UINT),
+    "glReadPixels": (None, INT, INT, INT, INT, UINT, UINT, PTR),
+    "glPixelStorei": (None, UINT, INT),
+    "glPixelTransferf": (None, UINT, FLOAT),
+}
+MODERN = {
+    "wglCreateContextAttribsARB": (PTR, PTR, PTR, PTR),
+    "glCreateShader": (UINT, UINT),
+    "glShaderSource": (None, UINT, INT, PTR, PTR),
+    "glCompileShader": (None, UINT),
+    "glCreateProgram": (UINT,),
+    "glAttachShader": (None, UINT, UINT),
+    "glLinkProgram": (None, UINT),
+    "glGetProgramiv": (None, UINT, UINT, PTR),
+    "glUseProgram": (None, UINT),
+    "glGetUniformLocation": (INT, UINT, c.c_char_p),
+    "glUniform4f": (None, INT, FLOAT, FLOAT, FLOAT, FLOAT),
+    "glGenVertexArrays": (None, INT, PTR),
+    "glBindVertexArray": (None, UINT),
+    "glGenFramebuffers": (None, INT, PTR),
+    "glBindFramebuffer": (None, UINT, UINT),
+    "glDeleteFramebuffers": (None, INT, PTR),
+    "glCheckFramebufferStatus": (UINT, UINT),
+    "glFramebufferTexture2D": (None, UINT, UINT, UINT, UINT, INT),
+    "glFramebufferTextureLayer": (None, UINT, UINT, UINT, INT, INT),
+    "glBlitFramebuffer": (None, *[INT] * 8, UINT, UINT),
+    "glBlitNamedFramebuffer": (None, UINT, UINT, *[INT] * 8, UINT, UINT),
+    "glGenRenderbuffers": (None, INT, PTR),
+    "glBindRenderbuffer": (None, UINT, UINT),
+    "glRenderbufferStorageMultisample": (None, UINT, INT, UINT, INT, INT),
+    "glFramebufferRenderbuffer": (None, UINT, UINT, UINT, UINT),
+    "glTexImage3D": (None, UINT, INT, INT, INT, INT, INT, INT, UINT, UINT, PTR),
+    "glGenBuffers": (None, INT, PTR),
+    "glBindBuffer": (None, UINT, UINT),
+    "glBufferData": (None, UINT, c.c_ssize_t, PTR, UINT),
+    "glClampColor": (None, UINT, UINT),
+    "glGenQueries": (None, INT, PTR),
+    "glBeginQuery": (None, UINT, UINT),
+    "glEndQuery": (None, UINT),
+    "glBeginConditionalRender": (None, UINT, UINT),
+    "glEndConditionalRender": (None,),
+    "glPushDebugGroup": (None, UINT, UINT, INT, c.c_char_p),
+    "glPopDebugGroup": (None,),
+    "glObjectLabel": (None, UINT, UINT, INT, c.c_char_p),
+}
+
+FB, READ_FB, DRAW_FB, COLOR0 = 0x8D40, 0x8CA8, 0x8CA9, 0x8CE0
+TEX_2D, TEX_ARRAY, TEX_CUBE, CUBE_POS_X = 0x0DE1, 0x8C1A, 0x8513, 0x8515
+RGBA8, RGBA, UBYTE, COLOR_BIT, NEAREST, BACK = 0x8058, 0x1908, 0x1401, 0x4000, 0x2600, 0x0405
+
+# State compared with stock at every checkpoint: name -> (enum, value count).
+STATE_INTS = {
+    "draw_fbo": (0x8CA6, 1),
+    "read_fbo": (0x8CAA, 1),
+    "renderbuffer": (0x8CA7, 1),
+    "program": (0x8B8D, 1),
+    "vao": (0x85B5, 1),
+    "array_buffer": (0x8894, 1),
+    "pixel_pack_buffer": (0x88ED, 1),
+    "pixel_unpack_buffer": (0x88EF, 1),
+    "active_texture": (0x84E0, 1),
+    "texture_2d": (0x8069, 1),
+    "read_buffer": (0x0C02, 1),
+    "draw_buffer": (0x0C01, 1),
+    "viewport": (0x0BA2, 4),
+    "scissor_box": (0x0C10, 4),
+    "color_mask": (0x0C23, 4),
+    "clamp_read_color": (0x891C, 1),
+    "pack_alignment": (0x0D05, 1),
+    "pack_row_length": (0x0D02, 1),
+    "pack_skip_pixels": (0x0D04, 1),
+    "pack_skip_rows": (0x0D03, 1),
+    "pack_swap_bytes": (0x0D00, 1),
+    "pack_image_height": (0x806C, 1),
+    "unpack_alignment": (0x0CF5, 1),
+    "unpack_row_length": (0x0CF2, 1),
+}
+STATE_ENABLES = {
+    "scissor_test": 0x0C11,
+    "blend": 0x0BE2,
+    "depth_test": 0x0B71,
+    "stencil_test": 0x0B90,
+    "cull_face": 0x0B44,
+    "framebuffer_srgb": 0x8DB9,
+    "dither": 0x0BD0,
+}
+STATE_COMPAT_FLOATS = {"red_scale": 0x0D14, "red_bias": 0x0D15, "alpha_scale": 0x0D1C, "depth_scale": 0x0D1E}
+
+
+class Unavailable(Exception):
+    """The driver cannot run this case."""
+
+
+class Host:
+    """A window, a GL context and the few helpers that the scenes share."""
+
+    def __init__(self, dll: str, case: Case) -> None:
+        from ctypes import wintypes as w
+
+        self.case = case
+        self.errors: list[str] = []
+        self.state: dict[str, dict] = {}
+        self.pixels: dict[str, str] = {}
+        self.expectation_errors: list[str] = []
+        self.window_readable = True
+        self.present_max: float | None = None
+
+        user32, gdi32 = c.WinDLL("user32"), c.WinDLL("gdi32")
+        gl = c.WinDLL(dll)
+        for name, (ret, *args) in EXPORTS.items():
+            fn = getattr(gl, name)
+            fn.restype, fn.argtypes = ret, args
+            setattr(self, name, fn)
+        user32.CreateWindowExW.restype = PTR
+        user32.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, *[INT] * 4, *[PTR] * 4]
+        user32.GetDC.restype, user32.GetDC.argtypes = PTR, [PTR]
+        gdi32.ChoosePixelFormat.argtypes = [PTR, PTR]
+        gdi32.SetPixelFormat.argtypes = [PTR, INT, PTR]
+
+        # WS_OVERLAPPEDWINDOW | WS_VISIBLE
+        window = user32.CreateWindowExW(0, "STATIC", "rtz-gl-host", 0x10CF0000, 0, 0, 200, 200, None, None, None, None)
+        self.dc = user32.GetDC(window)
+        # PIXELFORMATDESCRIPTOR: version 1, window | OpenGL | double buffer,
+        # 32-bit color, 24-bit depth, 8-bit stencil.
+        pfd = (BYTE * 40)()
+        pfd[0], pfd[2], pfd[4], pfd[9], pfd[23], pfd[24] = 40, 1, 0x25, 32, 24, 8
+        chosen = gdi32.ChoosePixelFormat(self.dc, pfd)
+        if not chosen or not gdi32.SetPixelFormat(self.dc, chosen, pfd):
+            raise RuntimeError("no usable pixel format")
+        self.ctx = self.wglCreateContext(self.dc)
+        if not self.ctx or not self.wglMakeCurrent(self.dc, self.ctx):
+            raise RuntimeError("no legacy GL context")
+        self._create_requested_context()
+        for name in MODERN:
+            setattr(self, name, self._modern(name))
+        self.version_text = self.glGetString(0x1F02).decode()
+        self.renderer = self.glGetString(0x1F01).decode()
+        self.version = tuple(int(x) for x in re.match(r"(\d+)\.(\d+)", self.version_text).groups())
+        self._require_context()
+        self.drain()
+        self.vao = self.gen(self.glGenVertexArrays)
+        self.glBindVertexArray(self.vao)
+        self._create_program()
+        self.glViewport(0, 0, SIZE, SIZE)
+
+    def _modern(self, name: str):
+        ret, *args = MODERN[name]
+        address = self.wglGetProcAddress(name.encode())
+        if not address or address in (1, 2, 3, 2**64 - 1):
+            return None
+        return c.WINFUNCTYPE(ret, *args)(address)
+
+    def _create_requested_context(self) -> None:
+        create = self._modern("wglCreateContextAttribsARB")
+        if create is None:
+            raise RuntimeError("wglCreateContextAttribsARB is missing: this is not a modern GL driver")
+        major, minor = self.case.version
+        attribs = [0x2091, major, 0x2092, minor, 0x2094, self.case.flags]
+        if self.case.profile:
+            attribs += [0x9126, self.case.profile]
+        ctx = create(self.dc, None, (INT * (len(attribs) + 1))(*attribs, 0))
+        if not ctx or not self.wglMakeCurrent(self.dc, ctx):
+            raise RuntimeError(f"the driver refused a {major}.{minor} context")
+        self.wglDeleteContext(self.ctx)
+        self.ctx = ctx
+
+    def _require_context(self) -> None:
+        if self.version < self.case.version:
+            raise RuntimeError(f"got OpenGL {self.version_text}, need {self.case.version}")
+        # A real driver answers a 3.x request with its newest version, which
+        # would silently skip the old code path that the case is for.
+        if self.case.mesa_env and self.version != self.case.version:
+            raise Unavailable(f"needs exactly OpenGL {self.case.version}, got {self.version_text}")
+        self.profile = self.ints(0x9126)[0] if self.version >= (3, 2) else CORE
+        if self.case.profile and self.profile != self.case.profile:
+            raise RuntimeError(f"wrong profile: {self.profile}")
+
+    def _create_program(self) -> None:
+        glsl = "#version 330 core\n" if self.version >= (3, 3) else "#version 140\n"
+        # One triangle covering the lower left half of the viewport.
+        vertex = glsl + (
+            "void main() { vec2 p = vec2(gl_VertexID == 1 ? 1.0 : -1.0, gl_VertexID == 2 ? 1.0 : -1.0);"
+            " gl_Position = vec4(p, 0.0, 1.0); }"
+        )
+        fragment = glsl + "uniform vec4 color; out vec4 result; void main() { result = color; }"
+        self.program = self.glCreateProgram()
+        for kind, source in ((0x8B31, vertex), (0x8B30, fragment)):
+            shader = self.glCreateShader(kind)
+            self.glShaderSource(shader, 1, (c.c_char_p * 1)(source.encode()), None)
+            self.glCompileShader(shader)
+            self.glAttachShader(self.program, shader)
+        self.glLinkProgram(self.program)
+        linked = INT()
+        self.glGetProgramiv(self.program, 0x8B82, c.byref(linked))
+        if not linked.value:
+            raise RuntimeError("the host's own shader did not link")
+        self.color_location = self.glGetUniformLocation(self.program, b"color")
+        self.glUseProgram(self.program)
+
+    # -- small helpers -------------------------------------------------------
+
+    def gen(self, generate) -> int:
+        name = UINT()
+        generate(1, c.byref(name))
+        return name.value
+
+    def ints(self, enum: int, count: int = 1) -> list[int]:
+        values = (INT * 16)()
+        self.glGetIntegerv(enum, values)
+        return list(values[:count])
+
+    def drain(self) -> list[int]:
+        codes = []
+        while len(codes) < 16 and (code := self.glGetError()):
+            codes.append(code)
+        return codes
+
+    def checkpoint(self, where: str) -> None:
+        """Record the GL errors and state that the application would see here."""
+        self.errors += [f"{where}: {code:#x}" for code in self.drain()]
+        state: dict = {name: self.ints(enum, count) for name, (enum, count) in STATE_INTS.items()}
+        state.update({name: self.glIsEnabled(enum) for name, enum in STATE_ENABLES.items()})
+        if self.profile == COMPAT:
+            for name, enum in STATE_COMPAT_FLOATS.items():
+                value = FLOAT()
+                self.glGetFloatv(enum, c.byref(value))
+                state[name] = value.value
+        self.drain()  # Queries that this context does not support.
+        self.state[where] = state
+
+    def texture(self) -> int:
+        name = self.gen(self.glGenTextures)
+        self.glBindTexture(TEX_2D, name)
+        self.glTexImage2D(TEX_2D, 0, RGBA8, SIZE, SIZE, 0, RGBA, UBYTE, None)
+        self.glTexParameteri(TEX_2D, 0x2801, NEAREST)
+        self.glBindTexture(TEX_2D, 0)
+        return name
+
+    def fbo(self, texture: int | None = None) -> int:
+        name = self.gen(self.glGenFramebuffers)
+        self.glBindFramebuffer(FB, name)
+        if texture is not None:
+            self.glFramebufferTexture2D(FB, COLOR0, TEX_2D, texture, 0)
+            self.require_complete()
+        return name
+
+    def msaa_fbo(self) -> int:
+        buffer = self.gen(self.glGenRenderbuffers)
+        self.glBindRenderbuffer(0x8D41, buffer)
+        self.glRenderbufferStorageMultisample(0x8D41, 4, RGBA8, SIZE, SIZE)
+        name = self.fbo()
+        self.glFramebufferRenderbuffer(FB, COLOR0, 0x8D41, buffer)
+        self.require_complete()
+        return name
+
+    def require_complete(self) -> None:
+        if self.glCheckFramebufferStatus(FB) != 0x8CD5:
+            raise RuntimeError("the host's own framebuffer is incomplete")
+
+    def bind(self, fbo: int) -> None:
+        self.glBindFramebuffer(FB, fbo)
+
+    def paint(self, level: int) -> None:
+        """Clear, then draw a triangle. `level` (1..255) is the largest channel."""
+        value = level / 255
+        self.glClearColor(value, value / 2, 0, 1)
+        self.glClear(COLOR_BIT)
+        self.glUniform4f(self.color_location, 0, value / 2, value, 1)
+        self.glDrawArrays(4, 0, 3)
+
+    def blit(self, source: int, target: int) -> None:
+        self.glBindFramebuffer(READ_FB, source)
+        self.glBindFramebuffer(DRAW_FB, target)
+        self.glBlitFramebuffer(0, 0, SIZE, SIZE, 0, 0, SIZE, SIZE, COLOR_BIT, NEAREST)
+
+    def read(self, name: str, fbo: int, level: int) -> None:
+        """Store a hash of the image and check it against what was painted."""
+        previous = self.ints(0x8CAA)[0]
+        self.glBindFramebuffer(READ_FB, fbo)
+        # The sentinel shows a readback that wrote nothing, as happens for a
+        # window that the desktop does not compose (#27).
+        data = (BYTE * (SIZE * SIZE * 4)).from_buffer_copy(b"\x7b" * (SIZE * SIZE * 4))
+        self.glReadPixels(0, 0, SIZE, SIZE, RGBA, UBYTE, data)
+        self.glBindFramebuffer(READ_FB, previous)
+        raw = bytes(data)
+        if fbo == 0 and raw == b"\x7b" * len(raw):
+            self.window_readable = False
+            return
+        self.pixels[name] = hashlib.sha256(raw).hexdigest()[:16]
+        half = level / 2
+        corners = {"drawn": (raw[0:3], (0, half, level)), "cleared": (raw[-4:-1], (level, half, 0))}
+        for corner, (actual, expected) in corners.items():
+            if any(abs(a - e) > 1.01 for a, e in zip(actual, expected)):
+                self.expectation_errors.append(f"{name}/{corner}: got {list(actual)}, painted {list(expected)}")
+
+    def swap(self, where: str) -> None:
+        self.checkpoint(f"before {where}")
+        self.present(where)
+        self.checkpoint(f"after {where}")
+
+    def present(self, where: str) -> None:
+        if not self.wglSwapBuffers(self.dc):
+            raise RuntimeError(f"{where} failed, Windows error {c.GetLastError()}")
+
+    def close(self) -> None:
+        self.wglMakeCurrent(None, None)
+        self.wglDeleteContext(self.ctx)
+
+
+# Each scene is a generator with three parts: set-up, the traced frame 2, then
+# what runs after its swap. The two `yield`s are the swaps.
+
+
+def scene_window(h: Host):
+    yield
+    h.paint(200)
+    h.present_max = 200
+    h.read("window", 0, 200)
+    yield
+
+
+def scene_fbo(h: Host):
+    fbo = h.fbo(h.texture())
+    yield
+    h.paint(120)
+    h.checkpoint("scene drawn")
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    h.read("scene", fbo, 120)
+
+
+def scene_blit(h: Host):
+    fbo = h.fbo(h.texture())
+    yield
+    h.paint(180)
+    h.blit(fbo, 0)
+    h.present_max = 180
+    h.checkpoint("blitted")
+    yield
+    h.read("scene", fbo, 180)
+
+
+def scene_msaa(h: Host):
+    resolved = h.fbo(h.texture())
+    scene = h.msaa_fbo()
+    yield
+    h.paint(120)
+    h.blit(scene, resolved)
+    h.checkpoint("resolved")
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    h.read("resolved", resolved, 120)
+
+
+def paint_targets(h: Host, targets: list[int]) -> None:
+    for index, fbo in enumerate(targets):
+        h.bind(fbo)
+        h.paint(40 + index)
+
+
+def scene_many(h: Host):
+    targets = [h.fbo(h.texture()) for _ in range(20)]
+    h.bind(0)
+    yield
+    paint_targets(h, targets)
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    for index in (0, 14, 19):
+        h.read(f"target {index}", targets[index], 40 + index)
+
+
+def scene_many_leave(h: Host):
+    targets = [h.fbo(h.texture()) for _ in range(20)]
+    h.bind(0)
+    yield
+    paint_targets(h, targets)
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    h.bind(targets[0])
+    yield
+    h.read("target 0", targets[0], 40)
+
+
+def scene_many_deleted(h: Host):
+    targets = [h.fbo(h.texture()) for _ in range(20)]
+    extra = h.fbo(h.texture())
+    h.bind(0)
+    yield
+    paint_targets(h, targets)
+    # Deleting the bound framebuffer binds 0 without a glBindFramebuffer call.
+    h.bind(extra)
+    h.glDeleteFramebuffers(1, c.byref(UINT(extra)))
+    h.checkpoint("deleted")
+    h.paint(200)
+    h.present_max = 200
+    h.bind(targets[0])
+    yield
+
+
+def scene_named_blit(h: Host):
+    fbo = h.fbo(h.texture())
+    yield
+    # Mesa's WGL driver refuses the swap if the window's back buffer was only
+    # ever written by a named blit, even without the proxy.
+    h.bind(0)
+    h.glClear(COLOR_BIT)
+    h.bind(fbo)
+    for index in range(15):
+        h.paint(60 + index)
+    h.paint(180)
+    h.glBlitNamedFramebuffer(fbo, 0, 0, 0, SIZE, SIZE, 0, 0, SIZE, SIZE, COLOR_BIT, NEAREST)
+    h.present_max = 180
+    h.checkpoint("named blit")
+    yield
+    h.read("scene", fbo, 180)
+
+
+def scene_delete_bound(h: Host):
+    fbo = h.fbo(h.texture())
+    h.bind(fbo)
+    yield
+    h.paint(120)
+    h.glDeleteFramebuffers(1, c.byref(UINT(fbo)))
+    h.checkpoint("deleted")
+    h.paint(200)
+    h.present_max = 200
+    yield
+
+
+def scene_split(h: Host):
+    source = h.fbo(h.texture())
+    h.paint(90)
+    h.bind(0)
+    yield
+    h.paint(200)
+    h.present_max = 200
+    h.glBindFramebuffer(READ_FB, source)
+    yield
+    h.read("source", source, 90)
+
+
+def display_list(h: Host, fbo: int):
+    h.bind(fbo)
+    yield
+    h.paint(120)
+    h.glNewList(1, 0x1300)  # GL_COMPILE
+    h.glClear(COLOR_BIT)
+    h.glEndList()
+    h.checkpoint("list compiled")
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    # Proxy calls recorded into the list by mistake would replay here.
+    for index in range(2):
+        h.glClearColor(1, 0, 0, 1)
+        h.glCallList(1)
+        h.checkpoint(f"replay {index}")
+        h.swap(f"replay swap {index}")
+
+
+def scene_display_list(h: Host):
+    yield from display_list(h, h.fbo(h.texture()))
+
+
+def scene_display_list_msaa(h: Host):
+    yield from display_list(h, h.msaa_fbo())
+
+
+def scene_conditional(h: Host):
+    fbo = h.fbo(h.texture())
+    h.paint(120)
+    # An empty occlusion query: the conditional draw must be discarded.
+    query = h.gen(h.glGenQueries)
+    h.glBeginQuery(0x8914, query)
+    h.glEndQuery(0x8914)
+    yield
+    h.glBeginConditionalRender(query, 0x8E13)
+    h.paint(250)
+    h.bind(0)
+    h.bind(fbo)
+    h.checkpoint("conditional")
+    h.glEndConditionalRender()
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    h.read("scene", fbo, 120)
+
+
+def scene_hostile(h: Host):
+    fbo = h.fbo(h.texture())
+    yield
+    h.paint(120)
+    buffer = h.gen(h.glGenBuffers)
+    h.glBindBuffer(0x88EB, buffer)  # GL_PIXEL_PACK_BUFFER
+    h.glBufferData(0x88EB, SIZE * SIZE * 16, None, 0x88E1)
+    for enum, value in ((0x0D05, 8), (0x0D02, 100), (0x0D04, 3), (0x0D03, 2), (0x0D00, 1)):
+        h.glPixelStorei(enum, value)
+    h.glPixelStorei(0x0CF5, 2)
+    h.glClampColor(0x891C, 1)
+    h.glPixelTransferf(0x0D14, 0.25)  # GL_RED_SCALE
+    h.glScissor(0, 0, 9, 7)
+    h.glEnable(0x0C11)
+    h.checkpoint("hostile")
+    h.bind(0)
+    h.glDisable(0x0C11)
+    h.paint(200)
+    h.glEnable(0x0C11)
+    h.present_max = 200
+    yield
+    h.glBindBuffer(0x88EB, 0)
+    for enum, value in ((0x0D05, 4), (0x0D02, 0), (0x0D04, 0), (0x0D03, 0), (0x0D00, 0)):
+        h.glPixelStorei(enum, value)
+    h.glPixelTransferf(0x0D14, 1)
+    h.read("scene", fbo, 120)
+
+
+def scene_labels(h: Host):
+    texture = h.texture()
+    h.fbo(texture)
+    yield
+    h.glPushDebugGroup(0x824A, 1, -1, f"{CANARY}Group".encode())
+    h.glObjectLabel(0x1702, texture, -1, f"{CANARY}Texture".encode())
+    h.paint(120)
+    h.glPopDebugGroup()
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+
+
+def scene_overlay_swap(h: Host):
+    yield
+    h.paint(200)
+    h.present_max = 200
+    # WGL_SWAP_OVERLAY1 is not a present: it must not end the captured frame.
+    # Drivers without overlay planes may refuse it, so the result is not used.
+    h.glDisable(0x0BD0)
+    h.wglSwapLayerBuffers(h.dc, 0x0002)
+    h.checkpoint("overlay swap")
+    h.paint(210)
+    h.present_max = 210
+    yield
+
+
+def scene_array(h: Host):
+    texture = h.gen(h.glGenTextures)
+    h.glBindTexture(TEX_ARRAY, texture)
+    h.glTexImage3D(TEX_ARRAY, 0, RGBA8, SIZE, SIZE, 3, 0, RGBA, UBYTE, None)
+    h.glBindTexture(TEX_ARRAY, 0)
+    fbo = h.fbo()
+    h.glFramebufferTextureLayer(FB, COLOR0, texture, 0, 1)
+    h.require_complete()
+    yield
+    h.paint(120)
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    h.read("scene", fbo, 120)
+
+
+def scene_cube(h: Host):
+    texture = h.gen(h.glGenTextures)
+    h.glBindTexture(TEX_CUBE, texture)
+    for face in range(6):
+        h.glTexImage2D(CUBE_POS_X + face, 0, RGBA8, SIZE, SIZE, 0, RGBA, UBYTE, None)
+    h.glBindTexture(TEX_CUBE, 0)
+    fbo = h.fbo()
+    h.glFramebufferTexture2D(FB, COLOR0, CUBE_POS_X, texture, 0)
+    h.require_complete()
+    yield
+    h.paint(120)
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+    h.read("scene", fbo, 120)
+
+
+def damage(h: Host, kind: str) -> None:
+    """Self-test only: do what a broken proxy would do during the traced swap."""
+    if kind == "error":
+        h.glEnable(0xFFFF)
+    elif kind == "state":
+        h.glPixelStorei(0x0D05, 1)
+    elif kind == "pixels":
+        h.glClearColor(0, 1, 0, 1)
+        h.glClear(COLOR_BIT)
+    elif kind == "crash":
+        c.string_at(8)
+    elif kind == "hang":
+        time.sleep(3600)
+
+
+def child_main(argv: list[str]) -> int:
+    dll, case_name, fault = argv
+    case = next(case for case in CASES if case.name == case_name)
+    result: dict = {}
+    try:
+        host = Host(dll, case)
+        result.update(version=host.version_text, renderer=host.renderer)
+        frames = globals()[f"scene_{case.scene}"](host)
+        next(frames)
+        host.swap("swap 1")
+        next(frames)
+        if fault == "pixels":
+            damage(host, fault)
+        host.checkpoint("before swap 2")
+        host.present("swap 2")
+        if fault not in ("none", "pixels"):
+            damage(host, fault)
+        host.checkpoint("after swap 2")
+        next(frames, None)
+        host.checkpoint("end")
+        host.close()
+        result.update(
+            errors=host.errors,
+            state=host.state,
+            pixels=host.pixels,
+            expectation_errors=host.expectation_errors,
+            window_readable=host.window_readable,
+            present_max=host.present_max,
+        )
+        time.sleep(0.35)  # Let the proxy's writer thread finish the trace file.
+    except Unavailable as reason:
+        result["unavailable"] = str(reason)
+    except Exception as error:  # noqa: BLE001 - reported by the parent
+        result["exception"] = f"{type(error).__name__}: {error}"
+    print(RESULT_PREFIX + json.dumps(result), flush=True)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Parent process: run the children and judge them against stock
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Options:
+    proxy_dll: pathlib.Path
+    system_dll: str
+    child_python: list[str]
+    child_timeout: float
+    work_dir: pathlib.Path
+
+
+def child_path(path: pathlib.Path) -> str:
+    # Wine maps Z: to the Unix root.
+    return str(path) if os.name == "nt" else "Z:" + str(path)
+
+
+def run_child(options: Options, case: Case, mode: str, fault: str = "none") -> dict:
+    case_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{case.name}-{mode}-", dir=options.work_dir))
+    dll = options.system_dll
+    if MODES[mode] is not None:
+        shutil.copy2(options.proxy_dll, case_dir / "opengl32.dll")
+        (case_dir / "config.toml").write_text(MODES[mode], encoding="ascii")
+        dll = child_path(case_dir / "opengl32.dll")
+    script = child_path(pathlib.Path(__file__).resolve())
+    try:
+        process = subprocess.run(
+            [*options.child_python, "-B", script, "--child", dll, case.name, fault],
+            cwd=case_dir,
+            env={**os.environ, **case.mesa_env},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=options.child_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"exception": f"no result after {options.child_timeout:g} s"}
+    line = next((x for x in process.stdout.splitlines() if x.startswith(RESULT_PREFIX)), None)
+    if line is None:
+        return {"exception": f"crashed with exit code {process.returncode}: {process.stderr.strip()[-300:]}"}
+    result = json.loads(line[len(RESULT_PREFIX) :])
+    traces = sorted(case_dir.glob("rtzwift-frame-trace-*.txt"))
+    result["traces"] = [path.read_text(encoding="utf-8", errors="replace") for path in traces]
+    log = case_dir / "rtzwift.log"
+    result["log"] = log.read_text(encoding="utf-8", errors="replace") if log.exists() else None
+    return result
+
+
+def first_difference(actual: dict, reference: dict) -> str | None:
+    for where, values in reference.items():
+        got = actual.get(where)
+        if got is None:
+            return f"{where}: checkpoint missing"
+        for name, value in values.items():
+            if got.get(name) != value:
+                return f"{where}: {name} is {got.get(name)}, stock has {value}"
+    return None
+
+
+def final_image_problem(trace: str, present_max: float) -> str | None:
+    """The last write to the window must be followed by a sample of the window."""
+    writes = re.findall(r"^seq=(\d+) count=(\d+) (?:DrawArrays|Clear |Blit)", trace, re.M)
+    last_write = max((int(seq) for seq, _ in writes), default=0)
+    samples = re.findall(r"^seq=(\d+) reason=\w+ fbo=0 .*?color_stats=(?:Some\(ColorStats \{(.*?)\}|None)", trace, re.M)
+    if not samples or int(samples[-1][0]) < last_write:
+        return "the presented image was not sampled"
+    maximum = re.search(r"\bmax: ([\d.]+)", samples[-1][1])
+    if maximum is None:
+        return "the presented image has no color statistics"
+    if abs(float(maximum[1]) - present_max / 255) > 0.01:
+        return f"the sampled image has a maximum of {maximum[1]}, painted {present_max / 255:.3f}"
+    return None
+
+
+def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | None) -> dict[str, str]:
+    """Return failed checks as {check: detail}."""
+    if "exception" in result:
+        return {"survives": result["exception"]}
+    failed: dict[str, str] = {}
+    if result["errors"] != stock["errors"]:
+        failed["gl_errors"] = f"{result['errors'][:4]}, stock has {stock['errors'][:4]}"
+    if difference := first_difference(result["state"], stock["state"]):
+        failed["gl_state"] = difference
+    if result["pixels"] != stock["pixels"]:
+        changed = [name for name in stock["pixels"] if result["pixels"].get(name) != stock["pixels"][name]]
+        failed["pixels"] = f"different from stock: {changed}"
+    text = (result["log"] or "") + "".join(result["traces"])
+    if CANARY in text:
+        failed["privacy"] = "a debug label from the application was recorded"
+    if mode == "disabled" and (result["log"] is not None or result["traces"]):
+        failed["disabled_is_silent"] = "the disabled proxy wrote a file"
+    if mode != "disabled" and expected_sha and f"({expected_sha})" not in (result["log"] or ""):
+        failed["build_revision"] = f"rtzwift.log does not name build {expected_sha}"
+    if mode == "idle" and result["traces"]:
+        failed["trace_file"] = "a trace was written without being requested"
+    if mode == "trace":
+        if len(result["traces"]) != 1:
+            failed["trace_file"] = f"expected one trace, found {len(result['traces'])}"
+        elif "truncated=false" not in result["traces"][0]:
+            failed["trace_file"] = "the trace is truncated"
+        elif case.presents and (problem := final_image_problem(result["traces"][0], result["present_max"])):
+            failed["final_image"] = problem
+    return failed
+
+
+def judge_stock(stock: dict) -> str | None:
+    """A reference that is itself wrong must never make a case pass."""
+    if "exception" in stock:
+        return stock["exception"]
+    if stock["errors"]:
+        return f"the host itself caused GL errors: {stock['errors'][:4]}"
+    if stock["expectation_errors"]:
+        return f"stock did not show what was painted: {stock['expectation_errors'][:2]}"
+    return None
+
+
+def judge_case(case: Case, results: dict[str, dict], expected_sha: str | None) -> dict:
+    stock = results["stock"]
+    report: dict = {"case": case.name, "status": "passed", "failures": [], "notes": []}
+    if "unavailable" in stock:
+        return {**report, "status": "unavailable", "notes": [stock["unavailable"]]}
+    report.update(version=stock.get("version"), renderer=stock.get("renderer"))
+    if problem := judge_stock(stock):
+        return {**report, "status": "failed", "failures": [{"mode": "stock", "check": "reference", "detail": problem}]}
+    if not stock["window_readable"]:
+        report["notes"].append("window pixels could not be read, so they were not compared")
+    known_seen = False
+    for mode in list(MODES)[1:]:
+        for check, detail in judge(case, mode, results[mode], stock, expected_sha).items():
+            if case.known_failure and mode == "trace" and check == case.known_failure[0]:
+                known_seen = True
+                report["notes"].append(f"known failure ({case.known_failure[1]}): {detail}")
+            else:
+                report["failures"].append({"mode": mode, "check": check, "detail": detail})
+    if case.known_failure and not known_seen:
+        detail = f"passes now: remove its known_failure marker ({case.known_failure[1]})"
+        report["failures"].append({"mode": "trace", "check": case.known_failure[0], "detail": detail})
+    if report["failures"]:
+        report["status"] = "failed"
+    elif known_seen:
+        report["status"] = "known_failure"
+    elif not stock["window_readable"]:
+        report["status"] = "partial"
+    return report
+
+
+def run_suite(options: Options, cases: list[Case], jobs: int, expected_sha: str | None) -> list[dict]:
+    reports = []
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        futures = {
+            case.name: {mode: pool.submit(run_child, options, case, mode) for mode in MODES} for case in cases
+        }
+        for case in cases:
+            results = {mode: future.result() for mode, future in futures[case.name].items()}
+            report = judge_case(case, results, expected_sha)
+            reports.append(report)
+            print(f"{report['status'].upper():14}{case.name}", flush=True)
+            for failure in report["failures"]:
+                print(f"    {failure['mode']}/{failure['check']}: {failure['detail']}")
+            for note in report["notes"]:
+                print(f"    {note}")
+    return reports
+
+
+# What each kind of damage must trigger, then a clean run that must recover.
+SELF_TEST = {
+    "error": "gl_errors",
+    "state": "gl_state",
+    "pixels": "pixels",
+    "crash": "survives",
+    "hang": "survives",
+    "none": None,
+}
+
+
+def self_test(options: Options, jobs: int) -> int:
+    """Damage a healthy run in each way that a broken proxy could, and check the verdict."""
+    case = next(case for case in CASES if case.name == "window")
+    quick = Options(**{**vars(options), "child_timeout": min(options.child_timeout, 15)})
+    problems = 0
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        stock_future = pool.submit(run_child, options, case, "stock")
+        # "window" reads its pixels before the damage, so the pixel fault uses a
+        # case that still has its target bound and reads it after the swap.
+        pixel_case = next(case for case in CASES if case.name == "fifteen-draws-then-named-blit")
+        pixel_stock_future = pool.submit(run_child, options, pixel_case, "stock")
+        futures = {}
+        for fault in SELF_TEST:
+            target = pixel_case if fault == "pixels" else case
+            chosen = quick if fault == "hang" else options
+            futures[fault] = pool.submit(run_child, chosen, target, "idle", fault)
+        for fault, check in SELF_TEST.items():
+            target, reference = (pixel_case, pixel_stock_future) if fault == "pixels" else (case, stock_future)
+            stock = reference.result()
+            if problem := judge_stock(stock):
+                print(f"FAILED        self-test reference: {problem}")
+                return 1
+            failed = judge(target, "idle", futures[fault].result(), stock, None)
+            caught = check in failed if check else not failed
+            problems += not caught
+            print(f"{'PASSED' if caught else 'FAILED':14}self-test {fault}: {failed or 'no failure reported'}")
+    return 1 if problems else 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("proxy_dll", type=pathlib.Path, help="path to the built rtzwift.dll")
+    parser.add_argument("--system-dll", default=None, help="stock opengl32.dll (default: the Windows system one)")
+    parser.add_argument("--case", action="append", choices=[case.name for case in CASES], help="run only this case")
+    parser.add_argument("--expected-sha", help="build revision that rtzwift.log must name")
+    parser.add_argument("--expect-renderer", help="fail unless GL_RENDERER contains this text")
+    parser.add_argument("--require-all", action="store_true", help="treat unavailable or partial cases as failures")
+    parser.add_argument("--self-test", action="store_true", help="check that the harness detects damage, then exit")
+    parser.add_argument("--json", type=pathlib.Path, metavar="FILE", help="also write a machine-readable report")
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="parallel child processes")
+    parser.add_argument("--child-timeout", type=float, default=60, metavar="SECONDS")
+    parser.add_argument(
+        "--child-python",
+        type=shlex.split,
+        default=[sys.executable],
+        metavar="COMMAND",
+        help="command that starts Windows Python for the children (for Wine, on Linux)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--child"]:
+        return child_main(argv[1:])
+    args = parse_args(argv)
+    if not args.proxy_dll.is_file():
+        print(f"proxy DLL not found: {args.proxy_dll}", file=sys.stderr)
+        return 2
+    system_root = os.environ.get("SystemRoot", r"C:\windows")
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="rtz-gl-", ignore_cleanup_errors=True) as work_dir:
+        options = Options(
+            proxy_dll=args.proxy_dll.resolve(),
+            system_dll=args.system_dll or rf"{system_root}\System32\opengl32.dll",
+            child_python=args.child_python,
+            child_timeout=args.child_timeout,
+            work_dir=pathlib.Path(work_dir),
+        )
+        if args.self_test:
+            return self_test(options, args.jobs)
+        cases = [case for case in CASES if not args.case or case.name in args.case]
+        reports = run_suite(options, cases, args.jobs, args.expected_sha)
+
+    renderers = sorted({r["renderer"] for r in reports if r.get("renderer")})
+    versions = sorted({r["version"] for r in reports if r.get("version")})
+    counts = {status: 0 for status in ("passed", "known_failure", "partial", "unavailable", "failed")}
+    for report in reports:
+        counts[report["status"]] += 1
+    problems = []
+    if args.expect_renderer and not (renderers and all(args.expect_renderer in name for name in renderers)):
+        problems.append(f"expected renderer {args.expect_renderer!r}, got {renderers}")
+    incomplete = counts["partial"] + counts["unavailable"]
+    if args.require_all and incomplete:
+        problems.append(f"{incomplete} case(s) did not run completely")
+    if counts["failed"] or problems:
+        exit_code = 1
+    else:
+        exit_code = 6 if incomplete else 0
+
+    digest = hashlib.sha256(args.proxy_dll.read_bytes()).hexdigest()
+    print("\nOpenGL: " + "; ".join(versions) + "\nRenderer: " + "; ".join(renderers))
+    print(f"Proxy: sha256 {digest[:16]}, build {args.expected_sha or 'not checked'}")
+    print(", ".join(f"{count} {status}" for status, count in counts.items() if count) or "no cases")
+    for problem in problems:
+        print(f"FAILED        {problem}")
+    if args.json:
+        summary = {
+            "report_version": REPORT_VERSION,
+            "evidence_level": "A",
+            "exit_code": exit_code,
+            "proxy_sha256": digest,
+            "expected_build": args.expected_sha,
+            "gl_versions": versions,
+            "renderers": renderers,
+            "seconds": round(time.monotonic() - started, 1),
+            "counts": counts,
+            "problems": problems,
+            "cases": reports,
+        }
+        args.json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
