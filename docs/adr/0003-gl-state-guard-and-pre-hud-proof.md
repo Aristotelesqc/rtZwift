@@ -132,10 +132,10 @@ Levels are those of [the hybrid development guide](../agents/hybrid-development.
 | Level C: ride and human review | Remaining ride-specific behavior and visual acceptance | Closes #3 where level B is not enough |
 
 - **Software platform (amends ADR 0002 §6).** The preferred platform is a separate Windows CI job where Microsoft's `opengl32.dll` loads Mesa as its installable driver. It tests the shipped MSVC `+crt-static` DLL through the same Microsoft layer that a real driver uses. ADR 0002 planned Linux with Wine instead. That route becomes the fallback, and stays available for local runs.
-- **What the Windows route has shown.** A [trial run](https://github.com/Aristotelesqc/rtZwift/actions/runs/52905478603) on a GitHub Windows runner obtained an OpenGL 4.6 Compatibility context on llvmpipe (Mesa 26.3.3) through Microsoft's `opengl32.dll`. Only the context was tried: the proxy has not run there yet. If it cannot, the required job moves to Linux with Wine and Mesa, without a new ADR.
+- **What the Windows route has shown.** A [trial run](https://github.com/Aristotelesqc/rtZwift/actions/runs/52905478603) on a GitHub Windows runner obtained an OpenGL 4.6 Compatibility context on llvmpipe (Mesa 26.3.3) through Microsoft's `opengl32.dll`. The CI-built proxy has run there since #38: [22 cases pass](https://github.com/Aristotelesqc/rtZwift/actions/runs/52977422779/job/164028566485) on `dev` at `28c4c6b`. They exercise today's hooks and frame tracer, not the guard or the proof passes of this ADR. If the proxy cannot run there, the required job moves to Linux with Wine and Mesa, without a new ADR.
 - **Third-party Mesa build.** The Windows job pins one Mesa package version and verifies its SHA-256 before use. It has read-only permissions, and is separate from the job that publishes the DLL and from the existing GDI 1.1 checks.
 - **One host for both level A tiers.** The same source and cases run in CI and on the development PC. #29 owns its design and name. `scripts/mock_gl46_host.py` in ADR 0002 is a placeholder: this host uses real OpenGL and is not a mock.
-- **Binary under test.** The software job loads the MSVC DLL that CI built from the same commit. In the Linux fallback, loading that DLL under Wine has not been tried either. If Wine cannot run it, the job builds the GNU target from that commit and its report says so, because that is not the shipped binary.
+- **Binary under test.** The software job loads the MSVC DLL that CI built from the same commit. In the Linux fallback, loading that DLL under Wine has not been tried. If Wine cannot run it, the job builds the GNU target from that commit and its report says so, because that is not the shipped binary.
 - **Every guard entry has a negative control.** The test must fail when that entry is removed, or the entry is recorded as defensive for that driver.
 - **Honest results.** A job that cannot create its context fails. It never reports a skipped suite as passed.
 - **Zwift runs** keep needing the owner's approval for each run (AGENTS.md).
@@ -157,7 +157,7 @@ ADR 0002 §6 describes this ADR as "incorporating clean-stock #3 findings". **Th
 | Number of qualifying frames, initially 3, and the loss limits of §3 | Boundary stability in loading, menus, and camera changes |
 | Whether Zwift reuses the modified image later, which would accumulate a tint | The ordered trace after the boundary |
 | CPU cost of the guard's queries on a hardware driver | Native level A run, then Zwift |
-| Whether the software job runs on Windows or on the Linux fallback | The first run of the proxy on that job, in #29 |
+| Whether the software job runs on Windows or on the Linux fallback | Settled by #38: the proxy runs on the Windows job (§5) |
 | Which vendor extension states need guarding rather than skipping | Extensions exposed by tested drivers |
 
 The rest is firm: state restoration, fail-closed skipping, no error draining, per-sample handling, one prospective pass per frame, and no injection in Zwift without an accepted predicate.
