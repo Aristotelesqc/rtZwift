@@ -1,6 +1,6 @@
 # ADR 0004: Configuration Schema, Local Runtime Control, Structured Logging, and Headless Measurement Contracts
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-30
 - **Related issues:** #1, #3, #4, #19, #23, #24, #25, #28, #29, #32
 - **Amends:** [ADR 0001 §7](0001-export-forwarding.md#7-deployment-and-milestone-1-configuration-lifecycle) (configuration lifecycle), [ADR 0002 §4](0002-gl-interception-and-frame-tracer.md#4-one-shot-binary-frame-tracer-readback-safety-and-gl_timestamp-timing) (trace triggers and file names) and [ADR 0002 §6](0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals) (scope reserved for ADR 0004). See [Amendments](#amendments-to-accepted-adrs).
@@ -24,7 +24,7 @@ These four areas are one decision because they share a schema, a session identit
 ### 1. Scope and sequencing
 
 - This ADR fixes contracts for the configuration schema, the companion CLI `rtzwift-ctl`, local runtime control, logging, and headless measurement.
-- Once this ADR is accepted, slices A to C below may start **before** the clean-stock captures of #3. #23, #24 and #25 currently place them after #3. Nothing in A to C depends on Zwift's frame structure, and they make those captures easier to run and diagnose.
+- Slices A to C below may start **before** the clean-stock captures of #3. #23, #24 and #25 placed them after #3 when this was written. Nothing in A to C depends on Zwift's frame structure, and they make those captures easier to run and diagnose.
 - Each slice is its own issue and pull request, in this order:
 
 | Slice | Content | Depends on |
@@ -113,7 +113,7 @@ These four areas are one decision because they share a schema, a session identit
 - The request is staged like a setting change (§5) and works with the default configuration, where the tracer is otherwise idle and knows no presenting `(context, window)` pair. The next successful main-plane present establishes the pair if none is known. A known pair keeps priority. If it has not presented for one second while another pair does, the request moves to that other pair. The result says whether the pair was kept, established or changed.
 - Success means that the trace file is written, and returns its name without its directory. If the timeout passes before the capture completes, the request is cancelled and the command returns 5. The render thread sees the cancellation no later than the next present, returns the tracer to `Idle` and writes no late trace. If the capture completed but the file is not confirmed in time, the command returns 6.
 - Each process gets one random **session ID**, created lazily outside `DllMain` from the system random generator. It is never derived from the user, machine, time or process ID.
-- The session ID appears in the log header, every JSON log record, the trace header, trace file names, `status` and reports. Trace files are named by session ID, a per-process capture number and the frame number. #37 already stops one launch from overwriting another's traces (#32 item 1) with a numeric suffix. Slice B adds the session ID and reuses the capture number of #37.
+- The session ID appears in the log header, every JSON log record, the trace header, trace file names, `status` and reports. Trace files are named by session ID, a per-process capture number and the frame number. #37, open at the time of writing, stops one launch from overwriting another's traces (#32 item 1) with a numeric suffix. Slice B adds the session ID and reuses the capture number of #37.
 - The trace header records which trigger fired.
 
 ### 7. Logging
@@ -158,7 +158,7 @@ No slice may claim the last row from the first three.
 
 ## Amendments to accepted ADRs
 
-These take effect only when this ADR is accepted. Everything else in ADR 0001 and ADR 0002 stays in force.
+These take effect with this ADR. Everything else in ADR 0001 and ADR 0002 stays in force.
 
 | Accepted text | Change |
 | --- | --- |
