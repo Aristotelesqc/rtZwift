@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related issues:** #1, #3, #4
+- **Amended by:** [ADR 0003](0003-gl-state-guard-and-pre-hud-proof.md), §6 only
 - **Amended by:** [ADR 0004](0004-config-control-logging-and-measurement-contracts.md#amendments-to-accepted-adrs) (§4, trace trigger and file names; §6, scope of ADR 0004)
 
 ## Context

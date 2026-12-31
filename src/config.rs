@@ -76,8 +76,9 @@ pub fn parse_trace_hotkey(raw: &str) -> Result<Option<u16>, InvalidHotkey> {
 
 /// Runtime proxy configuration loaded from `config.toml` beside the DLL.
 ///
-/// Defaults fail closed (`enabled: false`). Changing `enabled` from `false` to
-/// `true` requires restarting the host process.
+/// Defaults fail closed (`enabled: false`). The file is read once at startup, so
+/// changing `enabled` in either direction requires restarting the host process
+/// until #4 adds hot-reload. `false` to `true` still will after that (ADR 0002 §2).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Config {
