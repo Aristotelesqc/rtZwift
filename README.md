@@ -4,10 +4,11 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 
 ## Current status
 
-- **`dev` (primary development branch):** Active development happens here. Currently includes the Milestone 1 passthrough proxy (`#7`), `AGPL-3.0-only` license & ToS disclaimer (`#9`), Accepted [ADR 0001](docs/adr/0001-export-forwarding.md) (`#10`), Accepted [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) (`#22`), and rendering research archives (`#18`). Native Zwift validation on Windows (`#2`) is still pending.
-- **`main` (stable release branch):** Intentionally held at the initial governance bootstrap commit until a first build is ready for broader testing.
-- **Open PR `#26` (Milestone 2a, in review):** Implements ADR 0002's 29-hook interception surface (6 WGL + 23 GL 1.1; 339 forward thunks), per-context modern GL dispatch, `GL_TIMESTAMP` deferred timing, and one-shot binary frame tracer (`Refs #3`).
-- **Next milestones & optional tracks:** Native Zwift baseline capture & `docs/frame-anatomy.md` (`#3`), ADR 0003 / PR 2b (`GLStateGuard` Compatibility 4.6, pre-HUD boundary proofs), ADR 0004 / Milestone 2.5 observability & companion CLI (`#23`–`#25`), rendering pipeline milestones (`#4`–`#6`), and independent research tracks (`#11`–`#17`, `#19`–`#21`, `#27`–`#29`).
+`rtZwift` is in early development. It does not change Zwift's image yet. What exists today is a passthrough proxy and a diagnostic frame tracer, and neither has been verified in Zwift so far (#2, #3).
+
+- **`dev`:** the day-to-day integration branch, and the one to read.
+- **`main`:** held at the initial bootstrap commit until a first build is ready for broader testing.
+- **Next steps:** the [roadmap (#1)](https://github.com/Aristotelesqc/rtZwift/issues/1) holds the milestones, the order of work and the research tracks.
 
 ## Goals
 
@@ -15,29 +16,32 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 - **Pre-HUD 3D injection:** Intercept the transition between Zwift's 3D world rendering and its 2D HUD overlay so lighting, ambient occlusion, and tone mapping improve the 3D scene while keeping power numbers, leaderboards, and menus crisp and untouched.
 - **Modern screen-space lighting:** Depth linearization and view-space normal reconstruction, Ground Truth Ambient Occlusion (GTAO), Screen-Space Global Illumination (SSGI) with an À-Trous spatial denoiser, and AgX/ACES tone mapping.
 - **Fast iteration:** Live hot-reload of `.glsl` shaders and `config.toml` without restarting Zwift.
-- **Reference performance & hardware flexibility:** 4K (3840×2160) @ 60 Hz is the modern reference for qualification (≤ 5 ms GPU budget for V1 GTAO + AgX; ≤ 8–9 ms with SSGI + denoiser), not a single rigid target — static quality profiles and per-effect scaling (`#19`–`#21`) let different hardware setups favor fidelity, higher frame rates (e.g., 1080p high refresh), or a balance of both.
+- **Reference performance:** 4K (3840×2160) @ 60 Hz is the qualification reference (≤ 5 ms GPU budget for V1 GTAO + AgX; ≤ 8–9 ms with SSGI + denoiser). Static quality profiles and per-effect scaling are being researched (#19–#21) so that other hardware can favor fidelity, frame rate or a balance. A reduced profile does not count as meeting the reference budget.
 
 ## Architecture
 
-On `dev`, the proxy exposes 364 runtime `x86_64` jump thunks and 4 WGL hooks (`#7` / ADR 0001). Open PR `#26` (ADR 0002) promotes 25 exports to reach 339 forward thunks and 29 hooks (6 WGL + 23 GL 1.1), plus per-context modern GL wrapping and a one-shot frame tracer:
+The proxy exposes 339 runtime `x86_64` jump thunks and 29 hooks (6 WGL + 23 GL 1.1), following ADR 0001 and ADR 0002:
 
 ```text
 ZwiftApp.exe
   └─► opengl32.dll (Rust cdylib proxy, +crt-static, Win64 SEH)
-        ├── Runtime x86_64 jump thunks ──► system opengl32.dll (GetSystemDirectoryW)
-        │     (364 on dev; 339 in PR #26)
-        └── WGL / GL hooks (4 on dev; 29 in PR #26)
-              ├── [ADR 0002 / PR #26] Per-context modern GL dispatch + one-shot frame tracer
-              ├── [Planned — ADR 0003 / PR 2b] Strict RAII GLStateGuard + pre-HUD proof pass
-              ├── [Planned — #4–#6] Depth/normals -> GTAO -> SSGI -> À-Trous -> AgX/CAS/LUT
-              └── [Planned — ADR 0004 / #4, #23–#25] Structured logging, IPC CLI, overlay & hot-reload
+        ├── 339 runtime x86_64 jump thunks ──► system opengl32.dll (GetSystemDirectoryW)
+        └── 29 WGL / GL hooks
+              ├── Per-context modern GL dispatch + one-shot frame tracer (off by default)
+              ├── [Planned: ADR 0003 / PR 2b] Strict RAII GLStateGuard + pre-HUD proof pass
+              ├── [Planned: #4–#6] Depth/normals -> GTAO -> SSGI -> À-Trous -> AgX/CAS/LUT
+              └── [Planned: ADR 0004 / #4, #23–#25] Structured logging, IPC CLI, overlay & hot-reload
 ```
 
 See the [ADR index](docs/adr/README.md) for Accepted decisions ([ADR 0001](docs/adr/0001-export-forwarding.md) on export forwarding, Win64 SEH, FFI, and module lifetime; [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) on OpenGL interception, `GL_TIMESTAMP` timing, and the one-shot frame tracer).
 
 ## Configuration & quick safety check
 
-`config.toml` ships with diagnostic logging enabled while code defaults fail closed (`enabled = false` when missing, unreadable, non-UTF-8, or malformed). Setting `enabled = false` bypasses proxy logic without removing `opengl32.dll`; deleting `opengl32.dll` restores stock OpenGL loading. Logs fall back from the DLL directory to `%LOCALAPPDATA%\rtZwift\` and `%TEMP%\`, with PII/path scrubbing.
+The shipped `config.toml` sets `enabled = true`, so the hooks and diagnostic logging are active as soon as the files are in place. Without a valid `config.toml` (missing, unreadable, non-UTF-8 or malformed), the hooks stay off.
+
+To turn `rtZwift` off, set `enabled = false` **and restart Zwift**: the file is read once at startup, and a change made while Zwift is running has no effect until live reload exists (#4). Deleting `opengl32.dll` while Zwift is closed restores stock OpenGL loading.
+
+Logs are scrubbed of user names and paths. They go beside the DLL, or to `%LOCALAPPDATA%\rtZwift\` and then `%TEMP%\` when that folder is not writable.
 
 ## Build provenance
 
