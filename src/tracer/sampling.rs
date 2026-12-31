@@ -93,15 +93,15 @@ impl FrameTracer {
         if !default_pending && !draw_pending {
             return;
         }
+        let snap = backend.snapshot_state();
+        if draw_pending {
+            self.current_draw_fbo = snap.draw_fbo;
+        }
         if backend.is_compiling_display_list() {
             let skipped = u32::from(default_pending)
                 + u32::from(draw_pending && (!default_pending || self.current_draw_fbo != 0));
             self.skipped_samples = self.skipped_samples.saturating_add(skipped);
             return;
-        }
-        let snap = backend.snapshot_state();
-        if draw_pending {
-            self.current_draw_fbo = snap.draw_fbo;
         }
         // The pending named blit writes the image that will be presented.
         // Give it the reserved slot before sampling a distinct draw target.

@@ -1488,3 +1488,31 @@ fn presented_image_survives_fbo_switch_after_sample_limit() {
         assert_eq!(done.skipped_samples, u32::from(cleared), "{case}");
     }
 }
+
+#[test]
+fn display_list_skip_count_uses_driver_framebuffer() {
+    // A blit to framebuffer 0 is pending, then the host draws while compiling a
+    // list. If that draw also targets 0, one image is missed, otherwise two.
+    for (tracked, driver, expected) in [(7, 0, 1), (0, 7, 2), (7, 7, 2), (0, 0, 1)] {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        backend.snapshot.draw_fbo = tracked;
+        tracer.begin_capture(1, &mut backend);
+        tracer.written_fbos.insert(0);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        backend.snapshot.draw_fbo = driver;
+        backend.compiling_display_list = true;
+        tracer.sample_before_present(&mut backend);
+        assert_eq!(
+            tracer.skipped_samples, expected,
+            "tracked={tracked} driver={driver}"
+        );
+    }
+}
