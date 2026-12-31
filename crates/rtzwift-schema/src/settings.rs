@@ -1,0 +1,213 @@
+//! Setting definitions and the typed configuration built from them.
+
+use std::fmt;
+
+use serde::Deserialize;
+
+/// Diagnostic log verbosity written to `rtzwift.log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Error returned when `trace_hotkey` does not match a supported key name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidHotkey;
+
+/// Parses a `trace_hotkey` name into an optional Windows virtual-key code.
+///
+/// `""` and `"none"` (case-insensitive) return `Ok(None)`. Unknown names
+/// return `Err(InvalidHotkey)` so callers fail closed to disabled without
+/// echoing raw input.
+pub fn parse_trace_hotkey(raw: &str) -> Result<Option<u16>, InvalidHotkey> {
+    let key = raw.trim();
+    if key.is_empty() || key.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let upper = key.to_ascii_uppercase();
+    if let Some(num_str) = upper.strip_prefix('F') {
+        if let Ok(n) = num_str.parse::<u16>() {
+            if (1..=24).contains(&n) {
+                return Ok(Some(0x70 + (n - 1)));
+            }
+        }
+        return Err(InvalidHotkey);
+    }
+    if let Some(num_str) = upper.strip_prefix("NUMPAD") {
+        if let Ok(n) = num_str.parse::<u16>() {
+            if n <= 9 {
+                return Ok(Some(0x60 + n));
+            }
+        }
+        return Err(InvalidHotkey);
+    }
+    match upper.as_str() {
+        "PAUSE" => Ok(Some(0x13)),
+        "PRINTSCREEN" => Ok(Some(0x2C)),
+        "INSERT" => Ok(Some(0x2D)),
+        "END" => Ok(Some(0x23)),
+        "HOME" => Ok(Some(0x24)),
+        "SCROLLLOCK" => Ok(Some(0x91)),
+        _ => Err(InvalidHotkey),
+    }
+}
+
+/// Runtime proxy configuration loaded from `config.toml` beside the DLL.
+///
+/// Defaults fail closed (`enabled: false`). The file is read once at startup, so
+/// changing `enabled` in either direction requires restarting the host process
+/// until #4 adds hot-reload. `false` to `true` still will after that (ADR 0002 §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Non-optional kill-switch. Custom hooks run only when explicitly `true`.
+    pub enabled: bool,
+    /// Verbosity threshold for non-blocking file logging.
+    pub log_level: LogLevel,
+    /// Interval (in successful frames) between `wglSwapBuffers` diagnostic ticks.
+    /// Frame 1 is always logged when logging is active; `0` logs only frame 1.
+    pub swap_log_interval: u64,
+    /// Optional hotkey name for one-shot frame tracing (default `""` = disabled;
+    /// Zwift binds `F9` to video capture and `F10` to screenshot).
+    pub trace_hotkey: String,
+    /// Optional deterministic frame trace trigger (`0` = off; `N = 1` captures
+    /// the swap-1 boundary snapshot; `N >= 2` arms at swap `N - 1` to capture
+    /// frame `N` through swap `N`).
+    pub trace_on_frame: u64,
+    /// Pre-parsed Windows virtual-key code cached from `trace_hotkey`.
+    pub trace_hotkey_vk_cached: Option<u16>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            log_level: LogLevel::Info,
+            swap_log_interval: 600,
+            trace_hotkey: String::new(),
+            trace_on_frame: 0,
+            trace_hotkey_vk_cached: None,
+        }
+    }
+}
+
+impl Config {
+    /// Returns the validated Windows virtual-key code cached from
+    /// `trace_hotkey`, or `None` if disabled or invalid (O(1), no allocation).
+    #[inline]
+    pub fn trace_hotkey_vk(&self) -> Option<u16> {
+        self.trace_hotkey_vk_cached
+    }
+}
+
+/// When a changed setting takes effect. This is the contract of ADR 0004 §2.
+/// Until live control exists (#41), every change needs a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// Read at launch only.
+    Startup,
+    /// May change while the host is running.
+    Live,
+    /// May be turned off while running. Turning it on needs a restart.
+    LiveOffOnly,
+}
+
+/// Type and bounds of a setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    /// A whole number in `min..=max`.
+    Integer {
+        min: u64,
+        max: u64,
+    },
+    /// One of these exact names.
+    Choice(&'static [&'static str]),
+    /// A key name accepted by [`parse_trace_hotkey`].
+    Hotkey,
+}
+
+/// A default value, in the form it has in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingValue {
+    Bool(bool),
+    Integer(u64),
+    Text(&'static str),
+}
+
+/// Definition of one `config.toml` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub key: &'static str,
+    pub kind: Kind,
+    /// Value used when the setting is absent or invalid.
+    pub default: SettingValue,
+    pub description: &'static str,
+    pub apply: ApplyMode,
+}
+
+/// TOML integers are signed 64-bit, so this is the largest value a file can hold.
+const MAX_INTEGER: u64 = i64::MAX as u64;
+
+/// Every setting, in the order used by diagnostics.
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "enabled",
+        kind: Kind::Bool,
+        default: SettingValue::Bool(false),
+        description: "Kill-switch. rtZwift's hooks run only when this is exactly true.",
+        apply: ApplyMode::LiveOffOnly,
+    },
+    Setting {
+        key: "log_level",
+        kind: Kind::Choice(&["off", "error", "warn", "info", "debug"]),
+        default: SettingValue::Text("info"),
+        description: "How much is written to rtzwift.log.",
+        apply: ApplyMode::Live,
+    },
+    Setting {
+        key: "swap_log_interval",
+        kind: Kind::Integer {
+            min: 0,
+            max: MAX_INTEGER,
+        },
+        default: SettingValue::Integer(600),
+        description: "Log a frame tick every N successful frames. 0 logs frame 1 only.",
+        apply: ApplyMode::Live,
+    },
+    Setting {
+        key: "trace_hotkey",
+        kind: Kind::Hotkey,
+        default: SettingValue::Text(""),
+        description: "Key that captures one frame trace: F1-F24, INSERT, HOME, END, PAUSE, \
+                      SCROLLLOCK, PRINTSCREEN or NUMPAD0-NUMPAD9. \"\" or \"none\" disables it.",
+        apply: ApplyMode::Startup,
+    },
+    Setting {
+        key: "trace_on_frame",
+        kind: Kind::Integer {
+            min: 0,
+            max: MAX_INTEGER,
+        },
+        default: SettingValue::Integer(0),
+        description: "Capture frame N once, for automated tests. 0 disables it.",
+        apply: ApplyMode::Startup,
+    },
+];

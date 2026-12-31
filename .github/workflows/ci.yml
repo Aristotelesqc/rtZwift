@@ -51,13 +51,13 @@ jobs:
 
       - name: Run Clippy
         shell: pwsh
-        run: cargo clippy --locked --all-targets '--' -D warnings
+        run: cargo clippy --locked --workspace --all-targets '--' -D warnings
 
       - name: Run tests
         run: cargo test --locked --workspace
 
       - name: Build release DLL
-        run: cargo build --release --locked
+        run: cargo build --release --locked -p rtzwift
 
       - name: Write build metadata
         shell: pwsh

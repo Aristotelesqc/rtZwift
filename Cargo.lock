@@ -52,9 +52,17 @@ dependencies = [
 name = "rtzwift"
 version = "0.1.0"
 dependencies = [
+ "rtzwift-schema",
+ "windows-sys",
+]
+
+[[package]]
+name = "rtzwift-schema"
+version = "0.1.0"
+dependencies = [
  "serde",
  "toml",
- "windows-sys",
+ "toml_edit",
 ]
 
 [[package]]
