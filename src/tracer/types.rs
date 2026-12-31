@@ -79,6 +79,27 @@ pub struct ColorStats {
     pub pct_above_one: f32,
 }
 
+/// The five depth values read from a target, named by position so that no
+/// reader depends on their order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthGrid {
+    /// `(0, 0)`, `(right, 0)`, `(0, top)`, `(right, top)` in window coordinates.
+    pub corners: [f32; 4],
+    pub center: f32,
+}
+
+impl DepthGrid {
+    /// Reads each position of a `width` x `height` target once through `read(x, y)`.
+    pub fn read(width: i32, height: i32, mut read: impl FnMut(i32, i32) -> f32) -> Self {
+        let right = width.saturating_sub(1);
+        let top = height.saturating_sub(1);
+        Self {
+            corners: [read(0, 0), read(right, 0), read(0, top), read(right, top)],
+            center: read(width / 2, height / 2),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthStats {
     pub sample_count: usize,

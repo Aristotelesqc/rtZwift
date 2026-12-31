@@ -35,14 +35,13 @@ pub fn compute_color_stats(rgba: &[f32]) -> Option<ColorStats> {
     })
 }
 
-/// Computes empirical depth summary from a grid of depth samples.
-pub fn compute_depth_stats(depths: &[f32]) -> Option<DepthStats> {
-    if depths.is_empty() {
-        return None;
-    }
+/// Computes empirical depth summary from the corner and center depth samples.
+pub fn compute_depth_stats(grid: &DepthGrid) -> Option<DepthStats> {
+    let [a, b, c, d] = grid.corners;
+    let depths = [a, b, c, d, grid.center];
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
-    for &d in depths {
+    for d in depths {
         if d.is_finite() {
             min = min.min(d);
             max = max.max(d);
@@ -51,19 +50,12 @@ pub fn compute_depth_stats(depths: &[f32]) -> Option<DepthStats> {
     if !min.is_finite() {
         return None;
     }
-    let n = depths.len();
-    let center = depths[n / 2];
-    let corners = if n >= 4 {
-        [depths[0], depths[1], depths[2], depths[3]]
-    } else {
-        [depths[0]; 4]
-    };
     Some(DepthStats {
-        sample_count: n,
+        sample_count: depths.len(),
         min,
         max,
-        center,
-        corners,
+        center: grid.center,
+        corners: grid.corners,
     })
 }
 

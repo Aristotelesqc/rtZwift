@@ -46,7 +46,7 @@ use timing::{add_pending_timings, sub_pending_timings};
 pub use timing::{pending_timings_count, QuerySlotState, TimestampRing, TimestampSummary};
 pub use types::{
     AttachmentInfo, AttachmentObjectType, CaptureId, ColorStats, CompletedTrace, CoverageReport,
-    DepthStats, GlStateSnapshot, ProgramInfo, SampleReason, TargetSample,
+    DepthGrid, DepthStats, GlStateSnapshot, ProgramInfo, SampleReason, TargetSample,
 };
 
 pub const TRACE_EVENT_CAPACITY: usize = 32_768;

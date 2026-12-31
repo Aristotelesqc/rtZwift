@@ -30,7 +30,7 @@ struct MockGlBackend {
     read_color_calls: usize,
     read_depth_calls: usize,
     color_rgba: Vec<f32>,
-    depths: Vec<f32>,
+    depths: DepthGrid,
     next_query_id: u32,
     poll_ready: bool,
     ring: TimestampRing,
@@ -72,7 +72,10 @@ impl Default for MockGlBackend {
             read_color_calls: 0,
             read_depth_calls: 0,
             color_rgba: vec![0.2, 0.4, 0.6, 1.0, 4.0, 2.0, 1.5, 1.0],
-            depths: vec![0.1, 0.2, 0.5, 0.9, 0.99],
+            depths: DepthGrid {
+                corners: [0.1, 0.2, 0.5, 0.9],
+                center: 0.99,
+            },
             next_query_id: 1,
             poll_ready: true,
             ring: TimestampRing::new(),
@@ -171,9 +174,9 @@ impl GlProbeBackend for MockGlBackend {
         self.read_color_calls += 1;
         Some(self.color_rgba.clone())
     }
-    fn read_depth_grid(&mut self, _w: i32, _h: i32) -> Option<Vec<f32>> {
+    fn read_depth_grid(&mut self, _w: i32, _h: i32) -> Option<DepthGrid> {
         self.read_depth_calls += 1;
-        Some(self.depths.clone())
+        Some(self.depths)
     }
     fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo> {
         Some(ProgramInfo {
@@ -1550,4 +1553,21 @@ fn window_queries_bind_the_window_and_restore_the_host_fbo() {
         assert_eq!(current.get(), bound, "bound={bound} sampled={sampled}");
         assert_eq!(*binds.borrow(), expected, "bound={bound} sampled={sampled}");
     }
+}
+
+#[test]
+fn depth_stats_report_each_position_under_its_own_name() {
+    // Five unequal depths, laid out as a 64x48 target would hold them.
+    let depth_at = |x, y| match (x, y) {
+        (0, 0) => 0.1,
+        (63, 0) => 0.2,
+        (0, 47) => 0.3,
+        (63, 47) => 0.4,
+        (32, 24) => 0.9,
+        other => panic!("unexpected depth position {other:?}"),
+    };
+    let stats = compute_depth_stats(&DepthGrid::read(64, 48, depth_at)).expect("finite depths");
+    assert_eq!(stats.corners, [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(stats.center, 0.9);
+    assert_eq!((stats.min, stats.max, stats.sample_count), (0.1, 0.9, 5));
 }

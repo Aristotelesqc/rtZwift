@@ -1214,19 +1214,11 @@ impl GlProbeBackend for RealGlBackend<'_> {
         }
     }
 
-    fn read_depth_grid(&mut self, width: i32, height: i32) -> Option<Vec<f32>> {
+    fn read_depth_grid(&mut self, width: i32, height: i32) -> Option<DepthGrid> {
         unsafe {
             let p = try_resolve_probe_export_ptr(IDX_GL_READ_PIXELS)?;
             let read: GlReadPixelsFn = core::mem::transmute(p.as_ptr());
-            let coords = [
-                (0, 0),
-                (width.saturating_sub(1), 0),
-                (0, height.saturating_sub(1)),
-                (width.saturating_sub(1), height.saturating_sub(1)),
-                (width / 2, height / 2),
-            ];
-            let mut out = Vec::with_capacity(coords.len());
-            for (x, y) in coords {
+            Some(DepthGrid::read(width, height, |x, y| {
                 let mut d = 0.0f32;
                 read(
                     x,
@@ -1237,9 +1229,8 @@ impl GlProbeBackend for RealGlBackend<'_> {
                     GL_FLOAT,
                     (&mut d as *mut f32).cast(),
                 );
-                out.push(d);
-            }
-            Some(out)
+                d
+            }))
         }
     }
 
