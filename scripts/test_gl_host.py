@@ -433,6 +433,13 @@ class Host:
     def bind(self, fbo: int) -> None:
         self.glBindFramebuffer(FB, fbo)
 
+    def touch_window(self, then_bind: int) -> None:
+        """Mesa's WGL driver refuses to swap a window that was never drawn to
+        while framebuffer 0 was bound, even without the proxy."""
+        self.bind(0)
+        self.glClear(COLOR_BIT)
+        self.bind(then_bind)
+
     def paint(self, level: int) -> None:
         """Clear, then draw a triangle. `level` (1..255) is the largest channel."""
         value = level / 255
@@ -580,11 +587,7 @@ def scene_many_deleted(h: Host):
 def scene_named_blit(h: Host):
     fbo = h.fbo(h.texture())
     yield
-    # Mesa's WGL driver refuses the swap if the window's back buffer was only
-    # ever written by a named blit, even without the proxy.
-    h.bind(0)
-    h.glClear(COLOR_BIT)
-    h.bind(fbo)
+    h.touch_window(fbo)
     for index in range(15):
         h.paint(60 + index)
     h.paint(180)
@@ -732,12 +735,13 @@ def scene_depth(h: Host):
     buffer = h.gen(h.glGenRenderbuffers)
     h.glBindRenderbuffer(0x8D41, buffer)
     h.glRenderbufferStorage(0x8D41, 0x81A6, SIZE, SIZE)  # GL_DEPTH_COMPONENT24
-    h.fbo()
+    fbo = h.fbo()
     h.glFramebufferRenderbuffer(FB, 0x8D00, 0x8D41, buffer)
     h.glDrawBuffer(0)
     h.glReadBuffer(0)
     h.require_complete()
     yield
+    h.touch_window(fbo)
     h.glEnable(0x0C11)
     for (x, y), depth in DEPTHS.items():
         h.glScissor(x, y, 1, 1)
@@ -930,7 +934,9 @@ def final_image_problem(trace: str, present_max: float) -> str | None:
 
 
 def depth_problem(trace: str) -> str | None:
-    stats = re.search(r"depth_stats=Some\(DepthStats \{.*?center: ([\d.]+), corners: \[([\d., ]+)\]", trace)
+    # The window has depth too: only look at the application's framebuffer.
+    sample = r"^seq=\d+ reason=\w+ fbo=[1-9]\d* .*?"
+    stats = re.search(sample + r"depth_stats=Some\(DepthStats \{.*?center: ([\d.]+), corners: \[([\d., ]+)\]", trace, re.M)
     if stats is None:
         return "the trace has no depth samples"
     *corners, center = DEPTHS.values()
