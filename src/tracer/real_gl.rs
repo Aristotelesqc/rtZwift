@@ -209,6 +209,26 @@ fn read_buffer_valid_for_fbo(fbo: u32, mode: u32, ver: (i32, i32)) -> bool {
     }
 }
 
+/// Runs `query` while `fbo` is the draw framebuffer, then restores `bound`.
+///
+/// `GL_DOUBLEBUFFER`, `GL_SAMPLE_BUFFERS` and `GL_SAMPLES` describe the bound draw
+/// framebuffer, which is not always the one being sampled: the host can leave an
+/// FBO bound while the window still holds the image to present.
+pub(super) fn query_draw_fbo<T>(
+    fbo: u32,
+    bound: u32,
+    bind: impl Fn(u32),
+    query: impl FnOnce() -> T,
+) -> T {
+    if fbo == bound {
+        return query();
+    }
+    bind(fbo);
+    let value = query();
+    bind(bound);
+    value
+}
+
 impl RealGlBackend<'_> {
     unsafe fn get_int(&self, pname: u32) -> i32 {
         let mut val = 0i32;
@@ -287,10 +307,29 @@ impl RealGlBackend<'_> {
         }
     }
 
-    unsafe fn canonical_read_buffer(&self, fbo: u32) -> u32 {
+    /// See [`query_draw_fbo`]. Before GL 3.0 there is no framebuffer binding.
+    unsafe fn with_draw_fbo<T>(&mut self, fbo: u32, query: impl FnOnce(&Self) -> T) -> T {
+        if self.gl_version() < (3, 0) {
+            return query(self);
+        }
+        let bound = self.get_int(GL_DRAW_FRAMEBUFFER_BINDING) as u32;
+        let this = &*self;
+        query_draw_fbo(
+            fbo,
+            bound,
+            |target| this.bind_framebuffer(GL_DRAW_FRAMEBUFFER, target),
+            || query(this),
+        )
+    }
+
+    unsafe fn is_window_double_buffered(&mut self) -> bool {
+        self.with_draw_fbo(0, |gl| gl.get_bool(GL_DOUBLEBUFFER))
+    }
+
+    unsafe fn canonical_read_buffer(&mut self, fbo: u32) -> u32 {
         if fbo != 0 {
             GL_COLOR_ATTACHMENT0
-        } else if self.get_bool(GL_DOUBLEBUFFER) {
+        } else if self.is_window_double_buffered() {
             GL_BACK
         } else {
             GL_FRONT
@@ -371,7 +410,7 @@ impl RealGlBackend<'_> {
             };
             let f: GlGetFbAttParamivFn = core::mem::transmute(p.as_ptr());
             let att = if fbo == 0 {
-                if self.get_bool(GL_DOUBLEBUFFER) {
+                if self.is_window_double_buffered() {
                     GL_BACK_LEFT
                 } else {
                     GL_FRONT_LEFT
@@ -523,10 +562,12 @@ impl GlProbeBackend for RealGlBackend<'_> {
         }
     }
 
-    fn query_sample_buffers(&mut self, _fbo: u32) -> (i32, i32) {
+    fn query_sample_buffers(&mut self, fbo: u32) -> (i32, i32) {
         unsafe {
             if self.gl_version() >= (1, 3) {
-                (self.get_int(GL_SAMPLE_BUFFERS), self.get_int(GL_SAMPLES))
+                self.with_draw_fbo(fbo, |gl| {
+                    (gl.get_int(GL_SAMPLE_BUFFERS), gl.get_int(GL_SAMPLES))
+                })
             } else {
                 (0, 0)
             }
@@ -579,7 +620,7 @@ impl GlProbeBackend for RealGlBackend<'_> {
             let f: GlGetFbAttParamivFn = core::mem::transmute(p.as_ptr());
             // OpenGL 3.0–4.6 (§9.2.3): default framebuffer requires GL_BACK_LEFT/GL_FRONT_LEFT.
             let att = if fbo == 0 {
-                if self.get_bool(GL_DOUBLEBUFFER) {
+                if self.is_window_double_buffered() {
                     GL_BACK_LEFT
                 } else {
                     GL_FRONT_LEFT

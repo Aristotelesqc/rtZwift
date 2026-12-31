@@ -1522,3 +1522,32 @@ fn display_list_skip_count_uses_driver_framebuffer() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn window_queries_bind_the_window_and_restore_the_host_fbo() {
+    use super::real_gl::query_draw_fbo;
+    use std::cell::{Cell, RefCell};
+
+    // (host binding, sampled framebuffer, expected binds)
+    for (bound, sampled, expected) in [
+        (5, 0, vec![0, 5]), // FBO still bound at the swap: ask about the window.
+        (0, 0, vec![]),
+        (5, 5, vec![]),
+    ] {
+        let current = Cell::new(bound);
+        let binds = RefCell::new(Vec::new());
+        let described = query_draw_fbo(
+            sampled,
+            bound,
+            |fbo| {
+                current.set(fbo);
+                binds.borrow_mut().push(fbo);
+            },
+            || current.get(),
+        );
+        assert_eq!(described, sampled, "bound={bound} sampled={sampled}");
+        assert_eq!(current.get(), bound, "bound={bound} sampled={sampled}");
+        assert_eq!(*binds.borrow(), expected, "bound={bound} sampled={sampled}");
+    }
+}
