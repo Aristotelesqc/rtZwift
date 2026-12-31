@@ -34,7 +34,7 @@ These four areas are one decision because they share a schema, a session identit
 | C | Control pipe and live commands | A and B |
 | D | Headless measurement | C, the host of #29, and something to measure (#4) |
 
-- C and the PR 2b code of ADR 0003 both change the present path in `src/hooks.rs`. B and the #32 follow-ups both change `src/trace_writer.rs`. Do not run either pair in parallel.
+- Some work shares files and must not run in parallel. C and the PR 2b code of ADR 0003 (proposed in #34) both change the present path in `src/hooks.rs`. A, B and PR 2b all add settings to `src/config.rs`; whichever lands after A declares its settings in the schema. B and the #32 follow-ups both change `src/trace_writer.rs`.
 
 ### 2. One typed schema
 
