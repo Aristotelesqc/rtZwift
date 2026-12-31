@@ -130,11 +130,11 @@ pub trait GlProbeBackend {
     fn ensure_msaa_resolve_target(&mut self, width: i32, height: i32, internal_format: u32) -> u32;
     fn blit_resolve_color(&mut self, src_fbo: u32, dst_fbo: u32, width: i32, height: i32) -> bool;
     fn read_color_grid_rgba(&mut self, width: i32, height: i32) -> Option<Vec<f32>>;
-    fn read_depth_grid(&mut self, width: i32, height: i32) -> Option<Vec<f32>>;
+    fn read_depth_grid(&mut self, width: i32, height: i32) -> Option<DepthGrid>;
     fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo>;
     fn save_query_buffer_binding(&mut self) -> u32;
     fn set_query_buffer_binding(&mut self, buffer: u32);
-    fn begin_timestamp_span(&mut self, _frame: u64) {}
+    fn begin_timestamp_span(&mut self, _capture: CaptureId) {}
     fn end_timestamp_span(&mut self) {}
     fn poll_pending_timestamps(&mut self, _increment_age: bool) -> Vec<DeferredTimingRecord> {
         Vec::new()

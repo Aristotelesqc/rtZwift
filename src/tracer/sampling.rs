@@ -35,14 +35,13 @@ pub fn compute_color_stats(rgba: &[f32]) -> Option<ColorStats> {
     })
 }
 
-/// Computes empirical depth summary from a grid of depth samples.
-pub fn compute_depth_stats(depths: &[f32]) -> Option<DepthStats> {
-    if depths.is_empty() {
-        return None;
-    }
+/// Computes empirical depth summary from the corner and center depth samples.
+pub fn compute_depth_stats(grid: &DepthGrid) -> Option<DepthStats> {
+    let [a, b, c, d] = grid.corners;
+    let depths = [a, b, c, d, grid.center];
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
-    for &d in depths {
+    for d in depths {
         if d.is_finite() {
             min = min.min(d);
             max = max.max(d);
@@ -51,19 +50,12 @@ pub fn compute_depth_stats(depths: &[f32]) -> Option<DepthStats> {
     if !min.is_finite() {
         return None;
     }
-    let n = depths.len();
-    let center = depths[n / 2];
-    let corners = if n >= 4 {
-        [depths[0], depths[1], depths[2], depths[3]]
-    } else {
-        [depths[0]; 4]
-    };
     Some(DepthStats {
-        sample_count: n,
+        sample_count: depths.len(),
         min,
         max,
-        center,
-        corners,
+        center: grid.center,
+        corners: grid.corners,
     })
 }
 
@@ -93,15 +85,15 @@ impl FrameTracer {
         if !default_pending && !draw_pending {
             return;
         }
+        let snap = backend.snapshot_state();
+        if draw_pending {
+            self.current_draw_fbo = snap.draw_fbo;
+        }
         if backend.is_compiling_display_list() {
             let skipped = u32::from(default_pending)
                 + u32::from(draw_pending && (!default_pending || self.current_draw_fbo != 0));
             self.skipped_samples = self.skipped_samples.saturating_add(skipped);
             return;
-        }
-        let snap = backend.snapshot_state();
-        if draw_pending {
-            self.current_draw_fbo = snap.draw_fbo;
         }
         // The pending named blit writes the image that will be presented.
         // Give it the reserved slot before sampling a distinct draw target.
@@ -126,12 +118,22 @@ impl FrameTracer {
         } else {
             MAX_SAMPLES_PER_TRACE - 1
         };
-        if self.samples.len() >= limit || backend.is_compiling_display_list() {
+        // Ask the driver first: deleting the bound FBO rebinds 0 without a hooked call.
+        let snap = backend.snapshot_state();
+        self.current_draw_fbo = snap.draw_fbo;
+        let compiling = backend.is_compiling_display_list();
+        if self.samples.len() >= limit || compiling {
+            if !compiling && snap.draw_fbo == 0 {
+                // Framebuffer 0 may still be presented: keep it for the reserved slot.
+                self.written_fbos.insert(0);
+                if reason == SampleReason::BeforeFboSwitch {
+                    // Its content is intact, so it is only postponed, not skipped.
+                    return;
+                }
+            }
             self.skipped_samples = self.skipped_samples.saturating_add(1);
             return;
         }
-        let snap = backend.snapshot_state();
-        self.current_draw_fbo = snap.draw_fbo;
         self.sample_target_with_snapshot(snap.draw_fbo, reason, &snap, backend);
     }
 

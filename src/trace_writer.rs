@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -18,14 +18,18 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use crate::logging::{log_candidates, scrub_pii, ScrubContext};
-use crate::tracer::CompletedTrace;
+use crate::tracer::{CaptureId, CompletedTrace, MAX_PENDING_TIMESTAMP_AGE};
 
 const TRACE_CHANNEL_CAPACITY: usize = 8;
+const MAX_TRACES_PER_FRAME_NUMBER: u32 = 1000;
+/// Later captures after which a trace stops waiting for its timing. The tracer
+/// gives up on a query after this many swaps, and a capture takes at least one.
+const MAX_CAPTURES_AWAITING_TIMING: u64 = MAX_PENDING_TIMESTAMP_AGE as u64;
 
 /// Lightweight deferred GPU timestamp record appended to an existing frame trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredTimingRecord {
-    pub frame: u64,
+    pub capture: CaptureId,
     pub duration_ns: Option<u64>,
     pub status: &'static str,
 }
@@ -35,69 +39,86 @@ enum TraceMessage {
     DeferredTiming(DeferredTimingRecord),
 }
 
-fn trace_candidates(dll_dir: Option<PathBuf>, filename: &str) -> Vec<(PathBuf, bool)> {
+fn trace_dirs(dll_dir: Option<PathBuf>) -> Vec<(PathBuf, bool)> {
     log_candidates(dll_dir)
         .into_iter()
-        .map(|(log_path, create_parent)| {
-            let path = log_path
-                .parent()
-                .map(|p| p.join(filename))
-                .unwrap_or_else(|| PathBuf::from(filename));
-            (path, create_parent)
-        })
+        .map(|(log, create)| (log.parent().map(PathBuf::from).unwrap_or_default(), create))
         .collect()
 }
 
-fn open_trace_file_with_path(candidates: Vec<(PathBuf, bool)>) -> Option<(File, PathBuf)> {
-    for (path, create_parent) in candidates {
-        if create_parent {
-            if let Some(parent) = path.parent() {
-                if fs::create_dir_all(parent).is_err() {
-                    continue;
-                }
-            }
+/// Creates a new trace file and never reopens an existing one, so an earlier
+/// launch keeps its traces: `-f300.txt`, then `-f300-2.txt`, `-f300-3.txt`.
+fn create_trace_file(dirs: &[(PathBuf, bool)], frame: u64) -> Option<(File, PathBuf)> {
+    for (dir, create) in dirs {
+        if *create && fs::create_dir_all(dir).is_err() {
+            continue;
         }
-        if let Ok(file) = File::create(&path) {
-            return Some((file, path));
+        for n in 1..=MAX_TRACES_PER_FRAME_NUMBER {
+            let name = if n == 1 {
+                format!("rtzwift-frame-trace-f{frame}.txt")
+            } else {
+                format!("rtzwift-frame-trace-f{frame}-{n}.txt")
+            };
+            let path = dir.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Some((file, path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                // Not writable (for example under Program Files): next directory.
+                Err(_) => break,
+            }
         }
     }
     None
 }
 
+fn write_trace(out: impl Write, text: &str) -> io::Result<()> {
+    let mut out = BufWriter::new(out);
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Trace files that may still receive a deferred timing, by capture number.
+#[derive(Default)]
+struct AwaitingTiming(HashMap<u64, PathBuf>);
+
+impl AwaitingTiming {
+    /// Registers a complete trace file; a failed write gets no timing line.
+    fn register(&mut self, number: u64, path: PathBuf, written: io::Result<()>) {
+        if written.is_err() {
+            return;
+        }
+        // Some traces never get a deferred timing (it was already in the trace,
+        // or the queue was full), so old entries have to expire.
+        self.0
+            .retain(|&n, _| n.saturating_add(MAX_CAPTURES_AWAITING_TIMING) > number);
+        self.0.insert(number, path);
+    }
+
+    /// Each capture has a single timing span, so its entry is done after one use.
+    fn take(&mut self, number: u64) -> Option<PathBuf> {
+        self.0.remove(&number)
+    }
+}
+
 fn append_deferred_timing(
-    paths: &HashMap<u64, PathBuf>,
-    dll_dir: Option<PathBuf>,
+    awaiting: &mut AwaitingTiming,
     rec: &DeferredTimingRecord,
     scrub: &ScrubContext,
 ) {
+    // No file: the capture was aborted, not written or expired. Never guess a
+    // name from the frame number, which could belong to an earlier launch.
+    let Some(path) = awaiting.take(rec.capture.number) else {
+        return;
+    };
     let line = scrub_pii(
         &format!(
             "\n[deferred_timing] frame={} last_duration_ns={:?} status={} scope=capture_frame_includes_readbacks\n",
-            rec.frame, rec.duration_ns, rec.status
+            rec.capture.frame, rec.duration_ns, rec.status
         ),
         scrub,
     );
-    if let Some(path) = paths.get(&rec.frame) {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
-            return;
-        }
-    }
-    let filename = format!("rtzwift-frame-trace-f{}.txt", rec.frame);
-    for (path, create_parent) in trace_candidates(dll_dir, &filename) {
-        if create_parent {
-            if let Some(parent) = path.parent() {
-                if fs::create_dir_all(parent).is_err() {
-                    continue;
-                }
-            }
-        }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
-            return;
-        }
+    if let Ok(mut file) = OpenOptions::new().append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -114,7 +135,7 @@ pub fn format_trace(trace: &CompletedTrace, scrub: &ScrubContext) -> String {
     let _ = writeln!(
         out,
         "frame={} hglrc={:#x} hwnd={:#x} window={}x{} truncated={} dropped_count={} dropped_seq={:?}",
-        trace.frame,
+        trace.capture.frame,
         trace.hglrc,
         trace.hwnd,
         trace.window_width,
@@ -242,8 +263,18 @@ pub struct TraceWriter {
 }
 
 impl TraceWriter {
-    /// Creates a trace writer targeting `dir_candidates` (with `create_parent` flag).
-    pub fn new_with_dirs(dir_candidates: Option<PathBuf>, scrub: ScrubContext) -> Self {
+    /// Creates a trace writer using the same directory fallbacks as the log.
+    pub fn new_with_dirs(dll_dir: Option<PathBuf>, scrub: ScrubContext) -> Self {
+        Self::spawn(trace_dirs(dll_dir), scrub)
+    }
+
+    /// Creates a writer writing directly to `out_dir` (for tests).
+    #[cfg(test)]
+    pub fn new_for_dir(out_dir: PathBuf, scrub: ScrubContext) -> Self {
+        Self::spawn(vec![(out_dir, false)], scrub)
+    }
+
+    fn spawn(dirs: Vec<(PathBuf, bool)>, scrub: ScrubContext) -> Self {
         let (tx, rx) = mpsc::sync_channel::<TraceMessage>(TRACE_CHANNEL_CAPACITY);
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
@@ -251,86 +282,19 @@ impl TraceWriter {
         let worker = thread::Builder::new()
             .name("rtzwift-trace".to_owned())
             .spawn(move || {
-                let mut paths: HashMap<u64, PathBuf> = HashMap::new();
+                let mut awaiting = AwaitingTiming::default();
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         TraceMessage::Full(trace) => {
-                            let filename = format!("rtzwift-frame-trace-f{}.txt", trace.frame);
-                            let candidates = trace_candidates(dir_candidates.clone(), &filename);
-                            let Some((file, path)) = open_trace_file_with_path(candidates) else {
+                            let Some((file, path)) = create_trace_file(&dirs, trace.capture.frame)
+                            else {
                                 continue;
                             };
-                            let formatted = format_trace(&trace, &scrub);
-                            let mut writer = BufWriter::new(file);
-                            let _ = writer.write_all(formatted.as_bytes());
-                            let _ = writer.flush();
-                            paths.insert(trace.frame, path);
+                            let written = write_trace(file, &format_trace(&trace, &scrub));
+                            awaiting.register(trace.capture.number, path, written);
                         }
                         TraceMessage::DeferredTiming(rec) => {
-                            append_deferred_timing(&paths, dir_candidates.clone(), &rec, &scrub);
-                        }
-                    }
-                }
-                worker_alive.store(false, Ordering::Release);
-            })
-            .ok();
-
-        let worker_ok = worker.is_some();
-        if !worker_ok {
-            alive.store(false, Ordering::Release);
-        }
-
-        Self {
-            tx: worker_ok.then_some(tx),
-            alive,
-            #[cfg(test)]
-            worker,
-        }
-    }
-
-    /// Creates a writer writing directly to `out_dir` (for tests).
-    #[cfg(test)]
-    pub fn new_for_dir(out_dir: PathBuf, scrub: ScrubContext) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<TraceMessage>(TRACE_CHANNEL_CAPACITY);
-        let alive = Arc::new(AtomicBool::new(true));
-        let worker_alive = Arc::clone(&alive);
-
-        let worker = thread::Builder::new()
-            .name("rtzwift-trace-test".to_owned())
-            .spawn(move || {
-                let mut paths: HashMap<u64, PathBuf> = HashMap::new();
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        TraceMessage::Full(trace) => {
-                            let filename = format!("rtzwift-frame-trace-f{}.txt", trace.frame);
-                            let path = out_dir.join(filename);
-                            let Ok(file) = File::create(&path) else {
-                                continue;
-                            };
-                            let formatted = format_trace(&trace, &scrub);
-                            let mut writer = BufWriter::new(file);
-                            let _ = writer.write_all(formatted.as_bytes());
-                            let _ = writer.flush();
-                            paths.insert(trace.frame, path);
-                        }
-                        TraceMessage::DeferredTiming(rec) => {
-                            let line = scrub_pii(
-                                &format!(
-                                    "\n[deferred_timing] frame={} last_duration_ns={:?} status={} scope=capture_frame_includes_readbacks\n",
-                                    rec.frame, rec.duration_ns, rec.status
-                                ),
-                                &scrub,
-                            );
-                            let path = paths
-                                .get(&rec.frame)
-                                .cloned()
-                                .unwrap_or_else(|| out_dir.join(format!("rtzwift-frame-trace-f{}.txt", rec.frame)));
-                            if let Ok(mut file) =
-                                OpenOptions::new().create(true).append(true).open(&path)
-                            {
-                                let _ = file.write_all(line.as_bytes());
-                                let _ = file.flush();
-                            }
+                            append_deferred_timing(&mut awaiting, &rec, &scrub);
                         }
                     }
                 }
@@ -421,7 +385,8 @@ pub fn submit_deferred_timing(rec: DeferredTimingRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracer::{CompletedTrace, CoverageReport, EventKind, TimestampSummary, TraceEvent};
+    use crate::tracer::{CoverageReport, EventKind, TimestampSummary, TraceEvent};
+    use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -441,7 +406,10 @@ mod tests {
         };
 
         let trace = CompletedTrace {
-            frame: 7,
+            capture: CaptureId {
+                number: 1,
+                frame: 7,
+            },
             hglrc: 0x1000,
             hwnd: 0x2000,
             window_width: 1920,
@@ -493,7 +461,10 @@ mod tests {
         let writer = TraceWriter::new_for_dir(dir.clone(), scrub);
         assert!(writer.submit(trace));
         assert!(writer.submit_deferred_timing(DeferredTimingRecord {
-            frame: 7,
+            capture: CaptureId {
+                number: 1,
+                frame: 7,
+            },
             duration_ns: Some(432_100),
             status: "ready",
         }));
@@ -516,5 +487,167 @@ mod tests {
         assert!(text.contains("unwrapped_wgl_proc=glCustomExt"));
         assert!(!text.contains("AliceRider"));
         assert!(text.contains("<USER_PATH>"));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rtzwift-{tag}-{nonce}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// `window_width` marks each trace so tests can tell the files apart.
+    fn blank_trace(capture: CaptureId, window_width: i32) -> CompletedTrace {
+        CompletedTrace {
+            capture,
+            hglrc: 0x1000,
+            hwnd: 0x2000,
+            window_width,
+            window_height: 1,
+            truncated: false,
+            dropped_count: 0,
+            dropped_seq_range: None,
+            initial_snapshot: None,
+            events: Vec::new(),
+            samples: Vec::new(),
+            skipped_samples: 0,
+            programs: Vec::new(),
+            timing: TimestampSummary::default(),
+            coverage: CoverageReport::default(),
+        }
+    }
+
+    fn timing(capture: CaptureId, ns: u64) -> DeferredTimingRecord {
+        DeferredTimingRecord {
+            capture,
+            duration_ns: Some(ns),
+            status: "ready",
+        }
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    const FIRST: CaptureId = CaptureId {
+        number: 1,
+        frame: 300,
+    };
+    const SECOND: CaptureId = CaptureId {
+        number: 2,
+        frame: 300,
+    };
+
+    #[test]
+    fn second_launch_keeps_first_trace() {
+        let dir = temp_dir("two-launches");
+        for marker in [1111, 2222] {
+            let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+            assert!(writer.submit(blank_trace(FIRST, marker)));
+            writer.shutdown();
+        }
+        let first = read(&dir, "rtzwift-frame-trace-f300.txt");
+        let second = read(&dir, "rtzwift-frame-trace-f300-2.txt");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(first.contains("window=1111x1"));
+        assert!(second.contains("window=2222x1"));
+    }
+
+    #[test]
+    fn recreated_context_keeps_both_traces_and_routes_timings() {
+        let dir = temp_dir("recreated-context");
+        let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+        assert!(writer.submit(blank_trace(FIRST, 1111)));
+        assert!(writer.submit(blank_trace(SECOND, 2222)));
+        assert!(writer.submit_deferred_timing(timing(FIRST, 10)));
+        assert!(writer.submit_deferred_timing(timing(SECOND, 20)));
+        writer.shutdown();
+        let first = read(&dir, "rtzwift-frame-trace-f300.txt");
+        let second = read(&dir, "rtzwift-frame-trace-f300-2.txt");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(first.contains("window=1111x1") && first.contains("last_duration_ns=Some(10)"));
+        assert!(second.contains("window=2222x1") && second.contains("last_duration_ns=Some(20)"));
+        assert!(!first.contains("last_duration_ns=Some(20)"));
+    }
+
+    #[test]
+    fn timing_without_a_trace_leaves_older_files_alone() {
+        let dir = temp_dir("orphan-timing");
+        let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+        assert!(writer.submit(blank_trace(FIRST, 1111)));
+        writer.shutdown();
+        let before = read(&dir, "rtzwift-frame-trace-f300.txt");
+
+        // Next launch: its capture 1 was aborted, only the timing record arrives.
+        let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+        assert!(writer.submit_deferred_timing(timing(FIRST, 10)));
+        writer.shutdown();
+        let after = read(&dir, "rtzwift-frame-trace-f300.txt");
+        let files = fs::read_dir(&dir).expect("read dir").count();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(before, after);
+        assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn unusable_directory_falls_back_to_the_next_one() {
+        let dir = temp_dir("fallback");
+        let missing = dir.join("missing");
+        let (_, path) = create_trace_file(&[(missing, false), (dir.clone(), false)], 300)
+            .expect("second directory is usable");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(path, dir.join("rtzwift-frame-trace-f300.txt"));
+    }
+
+    #[test]
+    fn a_trace_waits_for_one_timing_only() {
+        let dir = temp_dir("one-timing");
+        let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+        assert!(writer.submit(blank_trace(FIRST, 1111)));
+        assert!(writer.submit_deferred_timing(timing(FIRST, 10)));
+        assert!(writer.submit_deferred_timing(timing(FIRST, 20)));
+        writer.shutdown();
+        let text = read(&dir, "rtzwift-frame-trace-f300.txt");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(text.matches("[deferred_timing]").count(), 1);
+        assert!(text.contains("last_duration_ns=Some(10)"));
+    }
+
+    #[test]
+    fn traces_waiting_for_a_timing_stay_bounded() {
+        let mut awaiting = AwaitingTiming::default();
+        for number in 1..=1000 {
+            awaiting.register(number, PathBuf::from(number.to_string()), Ok(()));
+        }
+        assert_eq!(awaiting.0.len() as u64, MAX_CAPTURES_AWAITING_TIMING);
+        assert_eq!(awaiting.take(1), None, "expired");
+        let oldest = 1001 - MAX_CAPTURES_AWAITING_TIMING;
+        assert_eq!(
+            awaiting.take(oldest),
+            Some(PathBuf::from(oldest.to_string()))
+        );
+        assert_eq!(awaiting.take(oldest), None, "already delivered");
+    }
+
+    #[test]
+    fn failed_write_never_waits_for_a_timing() {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // Small enough to sit in the buffer: only the flush reports the error.
+        let written = write_trace(FullDisk, "short trace");
+        assert!(written.is_err());
+        let mut awaiting = AwaitingTiming::default();
+        awaiting.register(1, PathBuf::from("partial"), written);
+        assert_eq!(awaiting.take(1), None);
     }
 }

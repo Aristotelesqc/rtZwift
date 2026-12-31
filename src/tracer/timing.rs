@@ -47,8 +47,8 @@ pub struct TimestampSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuerySlotState {
     Free,
-    Active { frame: u64 },
-    Pending { frame: u64, age: u32 },
+    Active { capture: CaptureId },
+    Pending { capture: CaptureId, age: u32 },
 }
 
 pub struct TimestampRing {
@@ -106,7 +106,7 @@ impl TimestampRing {
     }
 
     /// Opens a begin timestamp on a `Free` slot (never overwriting a `Pending` slot).
-    pub fn begin_span<E>(&mut self, frame: u64, qbo_supported: bool, emit_begin: E)
+    pub fn begin_span<E>(&mut self, capture: CaptureId, qbo_supported: bool, emit_begin: E)
     where
         E: FnOnce(usize) -> Option<(u32, u32)>,
     {
@@ -128,7 +128,7 @@ impl TimestampRing {
         };
         if let Some((begin_q, end_q)) = emit_begin(slot) {
             self.slot_queries[slot] = Some((begin_q, end_q));
-            self.slot_states[slot] = QuerySlotState::Active { frame };
+            self.slot_states[slot] = QuerySlotState::Active { capture };
         }
     }
 
@@ -138,20 +138,20 @@ impl TimestampRing {
     where
         E: FnOnce(u32),
     {
-        let Some((slot, frame)) = self
-            .slot_states
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| match s {
-                QuerySlotState::Active { frame } => Some((i, *frame)),
-                _ => None,
-            })
+        let Some((slot, capture)) =
+            self.slot_states
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| match s {
+                    QuerySlotState::Active { capture } => Some((i, *capture)),
+                    _ => None,
+                })
         else {
             return false;
         };
         if let Some((_, end_q)) = self.slot_queries[slot] {
             emit_end(end_q);
-            self.slot_states[slot] = QuerySlotState::Pending { frame, age: 0 };
+            self.slot_states[slot] = QuerySlotState::Pending { capture, age: 0 };
             return true;
         }
         self.slot_states[slot] = QuerySlotState::Free;
@@ -165,13 +165,13 @@ impl TimestampRing {
     {
         let mut resolved = Vec::new();
         for i in 0..TIMESTAMP_RING_DEPTH {
-            let QuerySlotState::Pending { frame, age } = self.slot_states[i] else {
+            let QuerySlotState::Pending { capture, age } = self.slot_states[i] else {
                 continue;
             };
             let Some((begin_q, end_q)) = self.slot_queries[i] else {
                 self.slot_states[i] = QuerySlotState::Free;
                 resolved.push(DeferredTimingRecord {
-                    frame,
+                    capture,
                     duration_ns: None,
                     status: "missing_query_handles",
                 });
@@ -182,7 +182,7 @@ impl TimestampRing {
                 self.completed_samples += 1;
                 self.last_duration_ns = Some(ns);
                 resolved.push(DeferredTimingRecord {
-                    frame,
+                    capture,
                     duration_ns: Some(ns),
                     status: "ready",
                 });
@@ -192,13 +192,13 @@ impl TimestampRing {
                     self.slot_states[i] = QuerySlotState::Free;
                     self.missed_samples += 1;
                     resolved.push(DeferredTimingRecord {
-                        frame,
+                        capture,
                         duration_ns: None,
                         status: "timeout_unavailable",
                     });
                 } else {
                     self.slot_states[i] = QuerySlotState::Pending {
-                        frame,
+                        capture,
                         age: next_age,
                     };
                 }
@@ -217,16 +217,16 @@ impl TimestampRing {
         for i in 0..TIMESTAMP_RING_DEPTH {
             match self.slot_states[i] {
                 QuerySlotState::Free => {}
-                QuerySlotState::Active { frame } => {
+                QuerySlotState::Active { capture } => {
                     self.slot_states[i] = QuerySlotState::Free;
                     self.missed_samples += 1;
                     out.push(DeferredTimingRecord {
-                        frame,
+                        capture,
                         duration_ns: None,
                         status: "context_deleted_unavailable",
                     });
                 }
-                QuerySlotState::Pending { frame, .. } => {
+                QuerySlotState::Pending { capture, .. } => {
                     self.slot_states[i] = QuerySlotState::Free;
                     pending_drained += 1;
                     let maybe_ns = self.slot_queries[i]
@@ -235,14 +235,14 @@ impl TimestampRing {
                         self.completed_samples += 1;
                         self.last_duration_ns = Some(ns);
                         out.push(DeferredTimingRecord {
-                            frame,
+                            capture,
                             duration_ns: Some(ns),
                             status: "ready_at_teardown",
                         });
                     } else {
                         self.missed_samples += 1;
                         out.push(DeferredTimingRecord {
-                            frame,
+                            capture,
                             duration_ns: None,
                             status: "context_deleted_unavailable",
                         });

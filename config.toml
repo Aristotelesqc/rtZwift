@@ -8,7 +8,9 @@
 
 # Non-optional kill-switch: set to false to bypass all rtZwift hooks
 # and fall back to stock OpenGL passthrough without removing opengl32.dll.
-# Changing `enabled` from false to true requires restarting the host process.
+# This file is read once at startup, so changing `enabled` in either direction
+# requires restarting Zwift until live reload exists (#4). Turning it back on
+# will still need a restart after that.
 enabled = true
 
 # Logging verbosity: "off", "error", "warn", "info", or "debug".

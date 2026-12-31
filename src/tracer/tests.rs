@@ -30,7 +30,7 @@ struct MockGlBackend {
     read_color_calls: usize,
     read_depth_calls: usize,
     color_rgba: Vec<f32>,
-    depths: Vec<f32>,
+    depths: DepthGrid,
     next_query_id: u32,
     poll_ready: bool,
     ring: TimestampRing,
@@ -72,7 +72,10 @@ impl Default for MockGlBackend {
             read_color_calls: 0,
             read_depth_calls: 0,
             color_rgba: vec![0.2, 0.4, 0.6, 1.0, 4.0, 2.0, 1.5, 1.0],
-            depths: vec![0.1, 0.2, 0.5, 0.9, 0.99],
+            depths: DepthGrid {
+                corners: [0.1, 0.2, 0.5, 0.9],
+                center: 0.99,
+            },
             next_query_id: 1,
             poll_ready: true,
             ring: TimestampRing::new(),
@@ -171,9 +174,9 @@ impl GlProbeBackend for MockGlBackend {
         self.read_color_calls += 1;
         Some(self.color_rgba.clone())
     }
-    fn read_depth_grid(&mut self, _w: i32, _h: i32) -> Option<Vec<f32>> {
+    fn read_depth_grid(&mut self, _w: i32, _h: i32) -> Option<DepthGrid> {
         self.read_depth_calls += 1;
-        Some(self.depths.clone())
+        Some(self.depths)
     }
     fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo> {
         Some(ProgramInfo {
@@ -191,10 +194,10 @@ impl GlProbeBackend for MockGlBackend {
         self.qbo_ops.push(buffer);
         self.qbo_binding = buffer;
     }
-    fn begin_timestamp_span(&mut self, frame: u64) {
+    fn begin_timestamp_span(&mut self, capture: CaptureId) {
         let qbo = self.qbo_supported;
         let next_id = &mut self.next_query_id;
-        self.ring.begin_span(frame, qbo, |_slot| {
+        self.ring.begin_span(capture, qbo, |_slot| {
             let b = *next_id;
             *next_id += 2;
             Some((b, b + 1))
@@ -233,6 +236,10 @@ impl GlProbeBackend for MockGlBackend {
     fn timestamp_summary(&self) -> TimestampSummary {
         self.ring.summary()
     }
+}
+
+fn capture(frame: u64) -> CaptureId {
+    CaptureId { number: 1, frame }
 }
 
 #[test]
@@ -324,7 +331,7 @@ fn hotkey_rising_edge_and_foreground_gating_and_scope() {
         CoverageReport::default(),
     );
     let completed = completed.expect("primary swap completes capture");
-    assert_eq!(completed.frame, 4);
+    assert_eq!(completed.capture.frame, 4);
     assert_eq!(completed.window_width, 3840);
     assert_eq!(completed.window_height, 2160);
     assert!(completed.events.iter().any(|e| matches!(
@@ -662,7 +669,7 @@ fn a4_scoped_frame_counter_ignores_foreign_presents() {
         )
         .0
         .expect("A's 3rd frame completes capture");
-    assert_eq!(done.frame, 3);
+    assert_eq!(done.capture.frame, 3);
     assert_eq!(tracer.scoped_frame_count(), 3);
 }
 
@@ -673,7 +680,7 @@ fn a7_timestamp_ring_defers_pending_slots_times_out_and_drains() {
         poll_ready: false,
         ..Default::default()
     };
-    backend.begin_timestamp_span(2);
+    backend.begin_timestamp_span(capture(2));
     backend.end_timestamp_span();
     assert!(backend.ring.has_pending());
     assert_eq!(backend.poll_pending_timestamps(true).len(), 0);
@@ -684,31 +691,31 @@ fn a7_timestamp_ring_defers_pending_slots_times_out_and_drains() {
     backend.poll_ready = true;
     let resolved = backend.poll_pending_timestamps(true);
     assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].frame, 2);
+    assert_eq!(resolved[0].capture.frame, 2);
     assert_eq!(resolved[0].duration_ns, Some(123_456));
     assert_eq!(resolved[0].status, "ready");
     assert!(!backend.ring.has_pending());
 
     // Timeout after MAX_PENDING_TIMESTAMP_AGE presents.
     let mut ring = TimestampRing::new();
-    ring.begin_span(5, false, |_| Some((1, 2)));
+    ring.begin_span(capture(5), false, |_| Some((1, 2)));
     assert!(ring.end_span(|_| {}));
     let mut out = Vec::new();
     for _ in 0..MAX_PENDING_TIMESTAMP_AGE {
         out.extend(ring.poll_pending(true, |_, _| None));
     }
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].frame, 5);
+    assert_eq!(out[0].capture.frame, 5);
     assert_eq!(out[0].duration_ns, None);
     assert_eq!(out[0].status, "timeout_unavailable");
 
     // Teardown drains unresolved pending slots cleanly.
     let mut td_ring = TimestampRing::new();
-    td_ring.begin_span(9, false, |_| Some((3, 4)));
+    td_ring.begin_span(capture(9), false, |_| Some((3, 4)));
     assert!(td_ring.end_span(|_| {}));
     let (drained, pending_cnt) = td_ring.drain_for_teardown(None);
     assert_eq!(pending_cnt, 1);
-    assert_eq!(drained[0].frame, 9);
+    assert_eq!(drained[0].capture.frame, 9);
     assert_eq!(drained[0].status, "context_deleted_unavailable");
 }
 
@@ -736,7 +743,7 @@ fn trace_on_frame_numbers_are_strictly_distinct_and_avoid_double_sampling() {
         )
         .0
         .expect("trace_on_frame=1 completes at swap 1");
-    assert_eq!(done1.frame, 1);
+    assert_eq!(done1.capture.frame, 1);
     assert!(t1.is_trace_on_frame_fired());
     assert_eq!(t1.state(), TracerState::Idle);
 
@@ -782,7 +789,7 @@ fn trace_on_frame_numbers_are_strictly_distinct_and_avoid_double_sampling() {
         )
         .0
         .expect("trace_on_frame=2 completes at swap 2");
-    assert_eq!(done2.frame, 2);
+    assert_eq!(done2.capture.frame, 2);
     assert_eq!(done2.samples.len(), 1);
     assert_eq!(b2.read_color_calls, 1);
 }
@@ -1348,7 +1355,9 @@ fn context_deleted_during_capturing_allows_trace_on_frame_retry() {
     );
     let done = done.expect("retry capture completes on new context");
     assert_eq!(done.hglrc, new_scope.hglrc);
-    assert_eq!(done.frame, 2);
+    assert_eq!(done.capture.frame, 2);
+    // Same frame number as the aborted capture, but not the same capture.
+    assert_eq!(done.capture.number, 2);
 }
 
 #[test]
@@ -1435,4 +1444,130 @@ fn debug_labels_are_opaque_in_trace_file() {
     ] {
         assert!(!trace.contains(canary));
     }
+}
+
+#[test]
+fn presented_image_survives_fbo_switch_after_sample_limit() {
+    const DRAW: EventKind = EventKind::DrawArrays {
+        mode: 4,
+        first: 0,
+        count: 3,
+    };
+    let scope = PresentScope {
+        hglrc: 0x1,
+        hwnd: 0x2,
+    };
+    let offscreen = MAX_SAMPLES_PER_TRACE as u32 - 1;
+
+    // `deleted_fbo`: the host deletes its bound FBO, so the driver falls back to
+    // framebuffer 0 without any bind call and the tracer's own value is stale.
+    // `cleared`: framebuffer 0 is cleared and redrawn after the limit is reached.
+    for (deleted_fbo, cleared) in [(false, false), (true, false), (false, true)] {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        tracer.begin_capture(2, &mut backend);
+        for fbo in 1..=offscreen {
+            tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, &mut backend);
+            backend.snapshot.draw_fbo = fbo;
+            tracer.on_draw(DRAW, &mut backend);
+        }
+
+        let bound = if deleted_fbo { 77 } else { 0 };
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, bound, &mut backend);
+        backend.snapshot.draw_fbo = 0;
+        tracer.on_draw(DRAW, &mut backend);
+        if cleared {
+            tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+            tracer.on_draw(DRAW, &mut backend);
+        }
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, 1, &mut backend);
+        backend.snapshot.draw_fbo = 1;
+        tracer.prepare_present_sample(scope, &mut backend);
+
+        let done = tracer.finalize(CoverageReport::default());
+        let last = done.samples.last().expect("samples");
+        let case = format!("deleted_fbo={deleted_fbo} cleared={cleared}");
+        assert_eq!(done.samples.len(), MAX_SAMPLES_PER_TRACE, "{case}");
+        assert_eq!(
+            (last.fbo, last.reason),
+            (0, SampleReason::BeforePresent),
+            "{case}"
+        );
+        // Only the image erased by the clear is really lost.
+        assert_eq!(done.skipped_samples, u32::from(cleared), "{case}");
+    }
+}
+
+#[test]
+fn display_list_skip_count_uses_driver_framebuffer() {
+    // A blit to framebuffer 0 is pending, then the host draws while compiling a
+    // list. If that draw also targets 0, one image is missed, otherwise two.
+    for (tracked, driver, expected) in [(7, 0, 1), (0, 7, 2), (7, 7, 2), (0, 0, 1)] {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        backend.snapshot.draw_fbo = tracked;
+        tracer.begin_capture(1, &mut backend);
+        tracer.written_fbos.insert(0);
+        tracer.on_draw(
+            EventKind::DrawArrays {
+                mode: 4,
+                first: 0,
+                count: 3,
+            },
+            &mut backend,
+        );
+        backend.snapshot.draw_fbo = driver;
+        backend.compiling_display_list = true;
+        tracer.sample_before_present(&mut backend);
+        assert_eq!(
+            tracer.skipped_samples, expected,
+            "tracked={tracked} driver={driver}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn window_queries_bind_the_window_and_restore_the_host_fbo() {
+    use super::real_gl::query_draw_fbo;
+    use std::cell::{Cell, RefCell};
+
+    // (host binding, sampled framebuffer, expected binds)
+    for (bound, sampled, expected) in [
+        (5, 0, vec![0, 5]), // FBO still bound at the swap: ask about the window.
+        (0, 0, vec![]),
+        (5, 5, vec![]),
+    ] {
+        let current = Cell::new(bound);
+        let binds = RefCell::new(Vec::new());
+        let described = query_draw_fbo(
+            sampled,
+            bound,
+            |fbo| {
+                current.set(fbo);
+                binds.borrow_mut().push(fbo);
+            },
+            || current.get(),
+        );
+        assert_eq!(described, sampled, "bound={bound} sampled={sampled}");
+        assert_eq!(current.get(), bound, "bound={bound} sampled={sampled}");
+        assert_eq!(*binds.borrow(), expected, "bound={bound} sampled={sampled}");
+    }
+}
+
+#[test]
+fn depth_stats_report_each_position_under_its_own_name() {
+    // Five unequal depths, laid out as a 64x48 target would hold them.
+    let depth_at = |x, y| match (x, y) {
+        (0, 0) => 0.1,
+        (63, 0) => 0.2,
+        (0, 47) => 0.3,
+        (63, 47) => 0.4,
+        (32, 24) => 0.9,
+        other => panic!("unexpected depth position {other:?}"),
+    };
+    let stats = compute_depth_stats(&DepthGrid::read(64, 48, depth_at)).expect("finite depths");
+    assert_eq!(stats.corners, [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(stats.center, 0.9);
+    assert_eq!((stats.min, stats.max, stats.sample_count), (0.1, 0.9, 5));
 }
