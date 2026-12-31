@@ -30,9 +30,9 @@ ZwiftApp.exe
               ├── Per-context modern GL dispatch + one-shot frame tracer (off by default)
               ├── [Planned: ADR 0003 / PR 2b] Strict RAII GLStateGuard + pre-HUD proof pass
               ├── [Planned: #4–#6] Depth/normals -> GTAO -> SSGI -> À-Trous -> AgX/CAS/LUT
-              ├── [Planned: ADR 0004 / #23–#25] Config schema, CLI, local control pipe, structured logging & headless measurement
+              ├── [Planned: ADR 0004 / #23, #40–#42] Config schema, CLI, local control pipe, structured logging & headless measurement
               ├── [Planned: #4] Shader & config.toml hot-reload
-              └── [Planned: #24, separate ADR to write] On-screen overlay & hardware telemetry
+              └── [Planned: #43, separate ADR to write] On-screen overlay & hardware telemetry
 ```
 
 See the [ADR index](docs/adr/README.md) for Accepted decisions ([ADR 0001](docs/adr/0001-export-forwarding.md) on export forwarding, Win64 SEH, FFI, and module lifetime; [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) on OpenGL interception, `GL_TIMESTAMP` timing, and the one-shot frame tracer; [ADR 0003](docs/adr/0003-gl-state-guard-and-pre-hud-proof.md) on the OpenGL state guard and pre-HUD proof passes; [ADR 0004](docs/adr/0004-config-control-logging-and-measurement-contracts.md) on configuration, local control, logging, and headless measurement). ADR 0003 and ADR 0004 are accepted decisions whose code is not written yet.
