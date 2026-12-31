@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-28
 - **Related issues:** #1, #2
+- **Amended by:** [ADR 0004](0004-config-control-logging-and-measurement-contracts.md#amendments-to-accepted-adrs) (§7, settings that can change while running)
 
 ## Context
 
