@@ -20,11 +20,11 @@ Repository rules for humans and coding agents working on `rtZwift`.
 
 ## Hybrid development and validation
 
-Remote, asynchronous development is a permanent project requirement. Prefer workflows that let contributors and agents build, run, diagnose and verify changes without physical access to the development PC. Control and evidence must remain useful without an interactive GUI; make results concise, reproducible, machine-readable where appropriate, and safe to inspect remotely.
+Remote, asynchronous development is a permanent project requirement. Prefer workflows that let contributors and agents build, test, diagnose and verify changes without physical access to the development PC or an interactive GUI. Complete automation is never a prerequisite for a feature.
 
-Build the smallest useful validation tools alongside the rendering work. Use the real proxy and shader implementations in deterministic hosts where possible, and distinguish synthetic evidence, native non-riding Zwift validation and human-led qualification. Do not make complete automation a prerequisite for every feature, and never bypass Windows session security or Zwift's supported startup and account flows.
+Deploying the proxy beside `ZwiftApp.exe` or starting Zwift needs the owner's explicit approval for that run. Never bypass Windows session security or Zwift's supported startup and account flows.
 
-Follow [docs/agents/hybrid-development.md](docs/agents/hybrid-development.md) for the development model, evidence boundaries and remote-work safeguards.
+Follow [docs/agents/hybrid-development.md](docs/agents/hybrid-development.md) for the evidence levels, their limits and the remote-work safeguards.
 
 ## Architecture decisions (ADRs)
 

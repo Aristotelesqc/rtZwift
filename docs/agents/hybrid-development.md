@@ -23,7 +23,9 @@ Remote and asynchronous development is a permanent project requirement, not a te
 
 Level A should use the real compiled proxy and actual shader/pass implementations wherever feasible, with original deterministic geometry and fixtures. The initial host should evolve through small, reusable tests as new failures and native observations are discovered. Avoid building a separate rendering engine or duplicating production shader logic.
 
-Keep the Zwift-specific boundary predicate separate from the reusable proof mechanism so the GL state guard and identity/tint tests can advance in isolation before the native predicate is established (#3, ADR 0003). This is a sequencing principle; implementation choices still require the appropriate ADR.
+Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only. A pull request that has none of the three levels should say so.
+
+Keep the Zwift-specific boundary predicate separate from the reusable proof mechanism so the GL state guard and identity/tint tests can advance in isolation before the native predicate is established (#3, ADR 0003). [ADR 0002 §6](../adr/0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals) expects ADR 0003 to incorporate clean-stock #3 findings. ADR 0003 must therefore amend that expectation, and state which decisions stay provisional until those findings exist. No PR 2b code merges before ADR 0003 is accepted.
 
 ## Session and measurement boundaries
 
@@ -37,7 +39,9 @@ Never claim native verification from a synthetic test. Report which level, revis
 
 ## Safety and scope
 
-Use only existing authorized remote supervision and locally scoped tooling. Leave Windows session security, official Zwift startup and authentication intact. Do not add network listeners, store credentials, automate unlocking, bypass security, simulate riding or sensors, submit activities, alter game assets or modify game preferences. Any proxy deployment or rollback must follow the existing repository safeguards and require an explicit owner-approved action where applicable.
+Use only existing authorized remote supervision and locally scoped tooling. Leave Windows session security, official Zwift startup and authentication intact. Do not add network listeners, store credentials, automate unlocking, bypass security, simulate riding or sensors, submit activities, alter game assets or modify game preferences.
+
+Two actions need the owner's explicit approval for that specific run: placing or replacing the proxy beside `ZwiftApp.exe`, and starting Zwift for a level B or C session. These sessions use the owner's account, so read the [Disclaimer](../../README.md#disclaimer) first. Removing a proxy that the same run deployed needs no further approval.
 
 Keep raw captures and logs local. Share sanitized, bounded evidence without rider identifiers, account information, personal telemetry, arbitrary application labels, local paths or machine identifiers. A partial test must never report a global pass.
 
