@@ -134,7 +134,7 @@ pub trait GlProbeBackend {
     fn introspect_program(&mut self, program: u32) -> Option<ProgramInfo>;
     fn save_query_buffer_binding(&mut self) -> u32;
     fn set_query_buffer_binding(&mut self, buffer: u32);
-    fn begin_timestamp_span(&mut self, _frame: u64) {}
+    fn begin_timestamp_span(&mut self, _capture: CaptureId) {}
     fn end_timestamp_span(&mut self) {}
     fn poll_pending_timestamps(&mut self, _increment_age: bool) -> Vec<DeferredTimingRecord> {
         Vec::new()

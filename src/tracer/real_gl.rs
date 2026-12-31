@@ -1296,10 +1296,10 @@ impl GlProbeBackend for RealGlBackend<'_> {
         unsafe { self.bind_buffer(GL_QUERY_BUFFER, buffer) }
     }
 
-    fn begin_timestamp_span(&mut self, frame: u64) {
+    fn begin_timestamp_span(&mut self, capture: CaptureId) {
         let qbo = self.supports_query_buffer_object();
         let mut ring = core::mem::take(&mut self.objects.timestamp_ring);
-        ring.begin_span(frame, qbo, |slot| unsafe {
+        ring.begin_span(capture, qbo, |slot| unsafe {
             let gq = gl_dispatch::resolve_internal(InternalProcId::GenQueries)?;
             let qc = gl_dispatch::resolve_internal(InternalProcId::QueryCounter)?;
             if self.objects.queries[slot * 2] == 0 {

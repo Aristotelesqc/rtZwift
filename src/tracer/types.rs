@@ -129,9 +129,18 @@ pub struct CoverageReport {
     pub unwrapped_wgl_procs: Vec<String>,
 }
 
+/// Identifies one capture of this process. `frame` alone is ambiguous: it starts
+/// again at 1 when the host recreates its context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureId {
+    /// Increases by one for each capture and is never reused.
+    pub number: u64,
+    pub frame: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletedTrace {
-    pub frame: u64,
+    pub capture: CaptureId,
     pub hglrc: usize,
     pub hwnd: usize,
     pub window_width: i32,

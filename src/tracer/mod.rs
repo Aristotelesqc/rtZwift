@@ -45,8 +45,8 @@ pub use sampling::{compute_color_stats, compute_depth_stats};
 use timing::{add_pending_timings, sub_pending_timings};
 pub use timing::{pending_timings_count, QuerySlotState, TimestampRing, TimestampSummary};
 pub use types::{
-    AttachmentInfo, AttachmentObjectType, ColorStats, CompletedTrace, CoverageReport, DepthStats,
-    GlStateSnapshot, ProgramInfo, SampleReason, TargetSample,
+    AttachmentInfo, AttachmentObjectType, CaptureId, ColorStats, CompletedTrace, CoverageReport,
+    DepthStats, GlStateSnapshot, ProgramInfo, SampleReason, TargetSample,
 };
 
 pub const TRACE_EVENT_CAPACITY: usize = 32_768;
@@ -84,7 +84,7 @@ pub struct FrameTracer {
     hotkey_was_down: bool,
     trace_on_frame_fired: bool,
     capturing_from_trace_on_frame: bool,
-    capturing_frame: u64,
+    capture: CaptureId,
     window_width: i32,
     window_height: i32,
     seq: u64,
@@ -131,7 +131,7 @@ impl FrameTracer {
             hotkey_was_down: false,
             trace_on_frame_fired: false,
             capturing_from_trace_on_frame: false,
-            capturing_frame: 0,
+            capture: CaptureId::default(),
             window_width: 0,
             window_height: 0,
             seq: 0,
@@ -318,7 +318,7 @@ impl FrameTracer {
                 let timing = backend.timestamp_summary();
                 let deferred = resolved
                     .into_iter()
-                    .filter(|r| r.frame != 1)
+                    .filter(|r| r.capture != self.capture)
                     .collect::<Vec<_>>();
                 self.state = TracerState::Finalizing;
                 let completed = self.finalize_with_timing(coverage, timing);
@@ -335,10 +335,9 @@ impl FrameTracer {
                 backend.end_timestamp_span();
                 let resolved = backend.poll_pending_timestamps(false);
                 let timing = backend.timestamp_summary();
-                let cur_frame = self.capturing_frame;
                 let deferred = resolved
                     .into_iter()
-                    .filter(|r| r.frame != cur_frame)
+                    .filter(|r| r.capture != self.capture)
                     .collect::<Vec<_>>();
                 self.state = TracerState::Finalizing;
                 let completed = self.finalize_with_timing(coverage, timing);
@@ -361,7 +360,10 @@ impl FrameTracer {
 
     pub fn begin_capture<B: GlProbeBackend>(&mut self, frame: u64, backend: &mut B) {
         self.state = TracerState::Capturing;
-        self.capturing_frame = frame;
+        self.capture = CaptureId {
+            number: self.capture.number + 1,
+            frame,
+        };
         self.seq = 0;
         self.events.clear();
         self.events.reserve(self.event_capacity);
@@ -381,7 +383,7 @@ impl FrameTracer {
         self.has_uncollapsed_low_occupancy_draws = false;
         self.capturing_from_trace_on_frame = false;
 
-        backend.begin_timestamp_span(frame);
+        backend.begin_timestamp_span(self.capture);
 
         // Mid-ride initial state snapshot (does not depend on Idle shadowing).
         let snap = backend.snapshot_state();
@@ -411,7 +413,7 @@ impl FrameTracer {
             None
         };
         CompletedTrace {
-            frame: self.capturing_frame,
+            capture: self.capture,
             hglrc: scope.hglrc,
             hwnd: scope.hwnd,
             window_width: self.window_width,

@@ -191,10 +191,10 @@ impl GlProbeBackend for MockGlBackend {
         self.qbo_ops.push(buffer);
         self.qbo_binding = buffer;
     }
-    fn begin_timestamp_span(&mut self, frame: u64) {
+    fn begin_timestamp_span(&mut self, capture: CaptureId) {
         let qbo = self.qbo_supported;
         let next_id = &mut self.next_query_id;
-        self.ring.begin_span(frame, qbo, |_slot| {
+        self.ring.begin_span(capture, qbo, |_slot| {
             let b = *next_id;
             *next_id += 2;
             Some((b, b + 1))
@@ -233,6 +233,10 @@ impl GlProbeBackend for MockGlBackend {
     fn timestamp_summary(&self) -> TimestampSummary {
         self.ring.summary()
     }
+}
+
+fn capture(frame: u64) -> CaptureId {
+    CaptureId { number: 1, frame }
 }
 
 #[test]
@@ -324,7 +328,7 @@ fn hotkey_rising_edge_and_foreground_gating_and_scope() {
         CoverageReport::default(),
     );
     let completed = completed.expect("primary swap completes capture");
-    assert_eq!(completed.frame, 4);
+    assert_eq!(completed.capture.frame, 4);
     assert_eq!(completed.window_width, 3840);
     assert_eq!(completed.window_height, 2160);
     assert!(completed.events.iter().any(|e| matches!(
@@ -662,7 +666,7 @@ fn a4_scoped_frame_counter_ignores_foreign_presents() {
         )
         .0
         .expect("A's 3rd frame completes capture");
-    assert_eq!(done.frame, 3);
+    assert_eq!(done.capture.frame, 3);
     assert_eq!(tracer.scoped_frame_count(), 3);
 }
 
@@ -673,7 +677,7 @@ fn a7_timestamp_ring_defers_pending_slots_times_out_and_drains() {
         poll_ready: false,
         ..Default::default()
     };
-    backend.begin_timestamp_span(2);
+    backend.begin_timestamp_span(capture(2));
     backend.end_timestamp_span();
     assert!(backend.ring.has_pending());
     assert_eq!(backend.poll_pending_timestamps(true).len(), 0);
@@ -684,31 +688,31 @@ fn a7_timestamp_ring_defers_pending_slots_times_out_and_drains() {
     backend.poll_ready = true;
     let resolved = backend.poll_pending_timestamps(true);
     assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].frame, 2);
+    assert_eq!(resolved[0].capture.frame, 2);
     assert_eq!(resolved[0].duration_ns, Some(123_456));
     assert_eq!(resolved[0].status, "ready");
     assert!(!backend.ring.has_pending());
 
     // Timeout after MAX_PENDING_TIMESTAMP_AGE presents.
     let mut ring = TimestampRing::new();
-    ring.begin_span(5, false, |_| Some((1, 2)));
+    ring.begin_span(capture(5), false, |_| Some((1, 2)));
     assert!(ring.end_span(|_| {}));
     let mut out = Vec::new();
     for _ in 0..MAX_PENDING_TIMESTAMP_AGE {
         out.extend(ring.poll_pending(true, |_, _| None));
     }
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].frame, 5);
+    assert_eq!(out[0].capture.frame, 5);
     assert_eq!(out[0].duration_ns, None);
     assert_eq!(out[0].status, "timeout_unavailable");
 
     // Teardown drains unresolved pending slots cleanly.
     let mut td_ring = TimestampRing::new();
-    td_ring.begin_span(9, false, |_| Some((3, 4)));
+    td_ring.begin_span(capture(9), false, |_| Some((3, 4)));
     assert!(td_ring.end_span(|_| {}));
     let (drained, pending_cnt) = td_ring.drain_for_teardown(None);
     assert_eq!(pending_cnt, 1);
-    assert_eq!(drained[0].frame, 9);
+    assert_eq!(drained[0].capture.frame, 9);
     assert_eq!(drained[0].status, "context_deleted_unavailable");
 }
 
@@ -736,7 +740,7 @@ fn trace_on_frame_numbers_are_strictly_distinct_and_avoid_double_sampling() {
         )
         .0
         .expect("trace_on_frame=1 completes at swap 1");
-    assert_eq!(done1.frame, 1);
+    assert_eq!(done1.capture.frame, 1);
     assert!(t1.is_trace_on_frame_fired());
     assert_eq!(t1.state(), TracerState::Idle);
 
@@ -782,7 +786,7 @@ fn trace_on_frame_numbers_are_strictly_distinct_and_avoid_double_sampling() {
         )
         .0
         .expect("trace_on_frame=2 completes at swap 2");
-    assert_eq!(done2.frame, 2);
+    assert_eq!(done2.capture.frame, 2);
     assert_eq!(done2.samples.len(), 1);
     assert_eq!(b2.read_color_calls, 1);
 }
@@ -1348,7 +1352,9 @@ fn context_deleted_during_capturing_allows_trace_on_frame_retry() {
     );
     let done = done.expect("retry capture completes on new context");
     assert_eq!(done.hglrc, new_scope.hglrc);
-    assert_eq!(done.frame, 2);
+    assert_eq!(done.capture.frame, 2);
+    // Same frame number as the aborted capture, but not the same capture.
+    assert_eq!(done.capture.number, 2);
 }
 
 #[test]
