@@ -47,7 +47,7 @@ Logs are scrubbed of user names and paths. They go beside the DLL, or to `%LOCAL
 
 ## Build provenance
 
-Local builds embed the short Git revision. The `-dirty` suffix covers staged, unstaged, or untracked changes to `.cargo/config.toml`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `config.toml`, `exports/opengl32_exports.txt`, `rust-toolchain.toml`, and `src/`. A failed Git revision or status check produces `unknown`. CI supplies the exact revision it checks out through `RTZ_GIT_SHA`.
+Local builds embed the short Git revision. The `-dirty` suffix covers staged, unstaged, or untracked changes to `.cargo/config.toml`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `config.toml`, `crates/`, `exports/opengl32_exports.txt`, `rust-toolchain.toml`, and `src/`. A failed Git revision or status check produces `unknown`. CI supplies the exact revision it checks out through `RTZ_GIT_SHA`.
 
 Run these checks from the worktree before a local qualification build.
 

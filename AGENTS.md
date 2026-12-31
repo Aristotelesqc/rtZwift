@@ -64,9 +64,9 @@ Once the Rust crate exists (`Cargo.toml` at repository root):
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release
+cargo build --release -p rtzwift
 ```
 
 On Windows, prefer a short external `CARGO_TARGET_DIR` (for example `C:\rtz-target\<topic>`) when building from worktrees to avoid long-path issues and keep worktrees clean.

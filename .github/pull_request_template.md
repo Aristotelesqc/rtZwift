@@ -13,7 +13,7 @@
 ## Test plan
 
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
 - [ ] Native Zwift verification on Windows (state commit SHA, scenes tested, or explain why not applicable)
 

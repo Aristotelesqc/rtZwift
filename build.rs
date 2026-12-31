@@ -13,6 +13,7 @@ const PROVENANCE_INPUTS: &[&str] = &[
     "Cargo.toml",
     "build.rs",
     "config.toml",
+    "crates",
     MANIFEST_PATH,
     "rust-toolchain.toml",
     "src",

@@ -1,0 +1,13 @@
+[package]
+name = "rtzwift-schema"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "The single definition of every rtZwift setting, shared by the proxy DLL and its tools"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Same version and features as the copy already used by `toml`.
+toml_edit = "0.22"
