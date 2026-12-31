@@ -93,19 +93,16 @@ CASES = [
     Case(
         "twenty-targets-then-leave",
         "many_leave",
-        known_failure=KnownFailure("final_image", "was not sampled", "#32 item 5"),
     ),
     Case(
         "twenty-targets-deleted-binding",
         "many_deleted",
-        known_failure=KnownFailure("final_image", "was not sampled", "#32 item 5"),
     ),
-    # An FBO stays bound at the swap, so the tracer's GL_DOUBLEBUFFER query
-    # describes that FBO, and the tracer reads the front buffer.
+    # An FBO stays bound at the swap, so a GL_DOUBLEBUFFER query describes that
+    # FBO. The tracer must still read the back buffer.
     Case(
         "fifteen-draws-then-named-blit",
         "named_blit",
-        known_failure=KnownFailure("final_image", "maximum of 0.0,", "#32, front buffer read while an FBO is bound"),
     ),
     Case("delete-bound-fbo", "delete_bound", profile=CORE),
     Case("split-read-and-draw-fbo", "split"),
@@ -124,7 +121,6 @@ CASES = [
         "depth-samples",
         "depth",
         presents=False,
-        known_failure=KnownFailure("depth_samples", "center is 0.3,", "review finding A1 on #37"),
     ),
 ]
 
