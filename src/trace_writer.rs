@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -18,10 +18,13 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use crate::logging::{log_candidates, scrub_pii, ScrubContext};
-use crate::tracer::{CaptureId, CompletedTrace};
+use crate::tracer::{CaptureId, CompletedTrace, MAX_PENDING_TIMESTAMP_AGE};
 
 const TRACE_CHANNEL_CAPACITY: usize = 8;
 const MAX_TRACES_PER_FRAME_NUMBER: u32 = 1000;
+/// Later captures after which a trace stops waiting for its timing. The tracer
+/// gives up on a query after this many swaps, and a capture takes at least one.
+const MAX_CAPTURES_AWAITING_TIMING: u64 = MAX_PENDING_TIMESTAMP_AGE as u64;
 
 /// Lightweight deferred GPU timestamp record appended to an existing frame trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,14 +71,43 @@ fn create_trace_file(dirs: &[(PathBuf, bool)], frame: u64) -> Option<(File, Path
     None
 }
 
+fn write_trace(out: impl Write, text: &str) -> io::Result<()> {
+    let mut out = BufWriter::new(out);
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Trace files that may still receive a deferred timing, by capture number.
+#[derive(Default)]
+struct AwaitingTiming(HashMap<u64, PathBuf>);
+
+impl AwaitingTiming {
+    /// Registers a complete trace file; a failed write gets no timing line.
+    fn register(&mut self, number: u64, path: PathBuf, written: io::Result<()>) {
+        if written.is_err() {
+            return;
+        }
+        // Some traces never get a deferred timing (it was already in the trace,
+        // or the queue was full), so old entries have to expire.
+        self.0
+            .retain(|&n, _| n.saturating_add(MAX_CAPTURES_AWAITING_TIMING) > number);
+        self.0.insert(number, path);
+    }
+
+    /// Each capture has a single timing span, so its entry is done after one use.
+    fn take(&mut self, number: u64) -> Option<PathBuf> {
+        self.0.remove(&number)
+    }
+}
+
 fn append_deferred_timing(
-    paths: &HashMap<u64, PathBuf>,
+    awaiting: &mut AwaitingTiming,
     rec: &DeferredTimingRecord,
     scrub: &ScrubContext,
 ) {
-    // No file: the capture was aborted or could not be written. Never guess a
+    // No file: the capture was aborted, not written or expired. Never guess a
     // name from the frame number, which could belong to an earlier launch.
-    let Some(path) = paths.get(&rec.capture.number) else {
+    let Some(path) = awaiting.take(rec.capture.number) else {
         return;
     };
     let line = scrub_pii(
@@ -250,7 +282,7 @@ impl TraceWriter {
         let worker = thread::Builder::new()
             .name("rtzwift-trace".to_owned())
             .spawn(move || {
-                let mut paths: HashMap<u64, PathBuf> = HashMap::new();
+                let mut awaiting = AwaitingTiming::default();
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         TraceMessage::Full(trace) => {
@@ -258,13 +290,11 @@ impl TraceWriter {
                             else {
                                 continue;
                             };
-                            let mut writer = BufWriter::new(file);
-                            let _ = writer.write_all(format_trace(&trace, &scrub).as_bytes());
-                            let _ = writer.flush();
-                            paths.insert(trace.capture.number, path);
+                            let written = write_trace(file, &format_trace(&trace, &scrub));
+                            awaiting.register(trace.capture.number, path, written);
                         }
                         TraceMessage::DeferredTiming(rec) => {
-                            append_deferred_timing(&paths, &rec, &scrub);
+                            append_deferred_timing(&mut awaiting, &rec, &scrub);
                         }
                     }
                 }
@@ -570,5 +600,54 @@ mod tests {
             .expect("second directory is usable");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(path, dir.join("rtzwift-frame-trace-f300.txt"));
+    }
+
+    #[test]
+    fn a_trace_waits_for_one_timing_only() {
+        let dir = temp_dir("one-timing");
+        let writer = TraceWriter::new_for_dir(dir.clone(), ScrubContext::default());
+        assert!(writer.submit(blank_trace(FIRST, 1111)));
+        assert!(writer.submit_deferred_timing(timing(FIRST, 10)));
+        assert!(writer.submit_deferred_timing(timing(FIRST, 20)));
+        writer.shutdown();
+        let text = read(&dir, "rtzwift-frame-trace-f300.txt");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(text.matches("[deferred_timing]").count(), 1);
+        assert!(text.contains("last_duration_ns=Some(10)"));
+    }
+
+    #[test]
+    fn traces_waiting_for_a_timing_stay_bounded() {
+        let mut awaiting = AwaitingTiming::default();
+        for number in 1..=1000 {
+            awaiting.register(number, PathBuf::from(number.to_string()), Ok(()));
+        }
+        assert_eq!(awaiting.0.len() as u64, MAX_CAPTURES_AWAITING_TIMING);
+        assert_eq!(awaiting.take(1), None, "expired");
+        let oldest = 1001 - MAX_CAPTURES_AWAITING_TIMING;
+        assert_eq!(
+            awaiting.take(oldest),
+            Some(PathBuf::from(oldest.to_string()))
+        );
+        assert_eq!(awaiting.take(oldest), None, "already delivered");
+    }
+
+    #[test]
+    fn failed_write_never_waits_for_a_timing() {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // Small enough to sit in the buffer: only the flush reports the error.
+        let written = write_trace(FullDisk, "short trace");
+        assert!(written.is_err());
+        let mut awaiting = AwaitingTiming::default();
+        awaiting.register(1, PathBuf::from("partial"), written);
+        assert_eq!(awaiting.take(1), None);
     }
 }
