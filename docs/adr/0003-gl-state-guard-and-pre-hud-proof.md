@@ -1,6 +1,6 @@
 # ADR 0003: OpenGL State Guard, Fail-Closed Injection, and Pre-HUD Proof Passes
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-31
 - **Related issues:** #1, #3, #27, #29
 - **Amends:** [ADR 0002 §6](0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals), in three places: its expectation that this ADR incorporates clean-stock #3 findings (§7), its choice of Linux with Wine as the software OpenGL platform (§5), and its rule to skip on any open host query (§2 allows `GL_TIME_ELAPSED`). Everything else in [ADR 0001](0001-export-forwarding.md) and ADR 0002 stays in force.
@@ -95,7 +95,7 @@ Skip when any of these holds:
 - **Scope.** One presenting `(context, window)` pair, reset only by a successful present of that pair.
 - **Once per frame.** The first valid candidate fires. A later candidate in the same frame is counted, never drawn, and disqualifies the predicate.
 - **Qualification.** Injection starts only after consecutive complete frames with exactly one candidate each. A frame with none or several candidates, or a skip under §2, stops injection until the predicate qualifies again.
-- **No repeated flicker.** Each loss doubles the number of frames needed to qualify again, up to a limit. After a few losses within ten seconds, injection stays off until the next launch, and the reason is logged once. An effect must never switch on and off repeatedly: that is unpleasant for any player and unsafe for people with photosensitive epilepsy.
+- **No repeated flicker.** A loss is the moment when a qualified predicate stops being qualified. Frames that pass while it is not qualified, such as a loading screen, are not further losses. Each loss doubles the number of frames needed to qualify again, up to a limit. After a few losses within ten seconds, injection stays off until the next launch, and the reason is logged once. An effect must never switch on and off repeatedly: that is unpleasant for any player and unsafe for people with photosensitive epilepsy.
 - **Cheap while waiting.** Observing events takes no global lock, allocates nothing, and issues no OpenGL query until a candidate appears.
 
 Two predicates are part of this decision:
