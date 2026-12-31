@@ -23,7 +23,15 @@ Remote and asynchronous development is a permanent project requirement, not a te
 
 Level A should use the real compiled proxy and actual shader/pass implementations wherever feasible, with original deterministic geometry and fixtures. The initial host should evolve through small, reusable tests as new failures and native observations are discovered. Avoid building a separate rendering engine or duplicating production shader logic.
 
-Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only. A pull request that has none of the three levels should say so.
+The level A host is [`scripts/test_gl_host.py`](../../scripts/test_gl_host.py). It compares the compiled DLL with stock OpenGL on whatever modern driver the machine has, and needs only Python on Windows:
+
+```powershell
+python scripts/test_gl_host.py C:\rtz-target\<topic>\release\rtzwift.dll --expected-sha <revision>
+```
+
+Exit code 6 means that nothing failed but that some checks could not run, such as cases that need Mesa's version override on a hardware driver. Report those as untested. A known defect carries a `known_failure` marker, which the fix must remove.
+
+Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only, and so is the CI job that runs `scripts/test_gl_host.py` on Windows with Mesa. A pull request that has none of the three levels should say so.
 
 Keep the Zwift-specific boundary predicate separate from the reusable proof mechanism so the GL state guard and identity/tint tests can advance in isolation before the native predicate is established (#3, ADR 0003). [ADR 0002 §6](../adr/0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals) expects ADR 0003 to incorporate clean-stock #3 findings. ADR 0003 must therefore amend that expectation, and state which decisions stay provisional until those findings exist. No PR 2b code merges before ADR 0003 is accepted.
 

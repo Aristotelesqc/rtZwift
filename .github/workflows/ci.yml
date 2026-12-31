@@ -18,6 +18,8 @@ jobs:
     name: Build, Lint, and Test (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 20
+    outputs:
+      compiled_short_sha: ${{ steps.build_meta.outputs.compiled_short_sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -90,3 +92,69 @@ jobs:
             target/release/rtzwift.dll
             config.toml
             target/release/build-metadata.txt
+
+  # Level A evidence on a software driver (docs/agents/hybrid-development.md).
+  # A separate job, so that the job above keeps testing GDI Generic 1.1.
+  opengl:
+    name: OpenGL host tests (Windows, Mesa llvmpipe)
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      MESA_VERSION: 26.3.3
+      MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+      GALLIUM_DRIVER: llvmpipe
+      RTZ_GIT_SHA: ${{ needs.windows.outputs.compiled_short_sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the release DLL built above
+        uses: actions/download-artifact@v4
+        with:
+          name: rtzwift-${{ needs.windows.outputs.compiled_short_sha }}
+          path: artifact
+
+      # The runner has no GPU, so Microsoft's opengl32.dll falls back to the
+      # driver registered under MSOGL. This keeps the real WGL runtime between
+      # the proxy and Mesa. Only for disposable CI machines.
+      - name: Register Mesa as the software OpenGL driver
+        id: mesa
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "mesa3d-$env:MESA_VERSION-release-msvc.7z"
+          $url = "https://github.com/pal1000/mesa-dist-win/releases/download/$env:MESA_VERSION/$archive"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\$archive" -MaximumRetryCount 3 -RetryIntervalSec 5
+          $actual = (Get-FileHash "$env:RUNNER_TEMP\$archive" -Algorithm SHA256).Hash
+          if ($actual -ne $env:MESA_SHA256) { throw "Mesa archive has SHA-256 $actual, expected $env:MESA_SHA256" }
+          7z e "$env:RUNNER_TEMP\$archive" "-o$env:RUNNER_TEMP\mesa" x64/libgallium_wgl.dll -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7z failed' }
+          Copy-Item "$env:RUNNER_TEMP\mesa\libgallium_wgl.dll" "$env:SystemRoot\System32\mesadrv.dll"
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\MSOGL'
+          New-Item $key -Force | Out-Null
+          New-ItemProperty $key -Name DLL -PropertyType String -Value mesadrv.dll | Out-Null
+          New-ItemProperty $key -Name DriverVersion -PropertyType DWord -Value 1 | Out-Null
+          New-ItemProperty $key -Name Flags -PropertyType DWord -Value 1 | Out-Null
+          New-ItemProperty $key -Name Version -PropertyType DWord -Value 2 | Out-Null
+
+      - name: Check that the harness detects a broken proxy
+        shell: pwsh
+        run: python -B scripts/test_gl_host.py artifact/target/release/rtzwift.dll --self-test
+
+      - name: Run the OpenGL host tests
+        if: ${{ !cancelled() && steps.mesa.outcome == 'success' }}
+        shell: pwsh
+        run: >-
+          python -B scripts/test_gl_host.py artifact/target/release/rtzwift.dll
+          --expected-sha "$env:RTZ_GIT_SHA" --expect-renderer llvmpipe --require-all --json gl-host-report.json
+
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gl-host-report-${{ needs.windows.outputs.compiled_short_sha }}
+          path: gl-host-report.json
+          if-no-files-found: ignore
