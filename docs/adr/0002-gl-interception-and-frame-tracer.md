@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-29
 - **Related issues:** #1, #3, #4
+- **Amended by:** [ADR 0003](0003-gl-state-guard-and-pre-hud-proof.md), §6 only
 
 ## Context
 
