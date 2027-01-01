@@ -1,6 +1,6 @@
 # ADR 0005: Release the Frame Tracer From a Window That Stopped Presenting
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2027-01-01
 - **Related issues:** #3, #32
 - **Amends:** [ADR 0002](0002-gl-interception-and-frame-tracer.md), §4, tracer scope only
