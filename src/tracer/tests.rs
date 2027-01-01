@@ -1571,3 +1571,201 @@ fn depth_stats_report_each_position_under_its_own_name() {
     assert_eq!(stats.center, 0.9);
     assert_eq!((stats.min, stats.max, stats.sample_count), (0.1, 0.9, 5));
 }
+
+const TEMPORARY: PresentScope = PresentScope {
+    hglrc: 0x10,
+    hwnd: 0x11,
+};
+/// Same context as [`TEMPORARY`], so no `wglDeleteContext` ever releases it.
+const REPLACEMENT: PresentScope = PresentScope {
+    hglrc: 0x10,
+    hwnd: 0x22,
+};
+
+/// One successful foreground present with the trace key up.
+fn present(
+    tracer: &mut FrameTracer,
+    backend: &mut MockGlBackend,
+    scope: PresentScope,
+    trace_on_frame: u64,
+) -> Option<CompletedTrace> {
+    present_with_key(tracer, backend, scope, trace_on_frame, false)
+}
+
+fn present_with_key(
+    tracer: &mut FrameTracer,
+    backend: &mut MockGlBackend,
+    scope: PresentScope,
+    trace_on_frame: u64,
+    hotkey_down: bool,
+) -> Option<CompletedTrace> {
+    tracer
+        .on_present_swap(
+            scope,
+            true,
+            1920,
+            1080,
+            hotkey_down,
+            true,
+            trace_on_frame,
+            backend,
+            CoverageReport::default(),
+        )
+        .0
+}
+
+#[test]
+fn hotkey_capture_is_abandoned_when_its_window_is_replaced() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    present_with_key(&mut tracer, &mut backend, TEMPORARY, 0, true);
+    assert_eq!(tracer.capturing_scope(), Some(TEMPORARY));
+
+    for _ in 0..400 {
+        assert!(present(&mut tracer, &mut backend, REPLACEMENT, 0).is_none());
+    }
+    assert_eq!(tracer.state(), TracerState::Idle);
+    assert_eq!(tracer.scope(), Some(REPLACEMENT));
+
+    // The key works again on the new window, and its GPU timing is its own.
+    present_with_key(&mut tracer, &mut backend, REPLACEMENT, 0, true);
+    let (done, deferred) = tracer.on_present_swap(
+        REPLACEMENT,
+        true,
+        1920,
+        1080,
+        false,
+        true,
+        0,
+        &mut backend,
+        CoverageReport::default(),
+    );
+    let done = done.expect("new window is traced");
+    assert_eq!(done.hwnd, REPLACEMENT.hwnd);
+    assert_eq!(done.capture.number, 2);
+    assert_eq!(done.timing.completed_samples, 1);
+    assert_eq!(done.timing.missed_samples, 1, "the abandoned capture's");
+    assert_eq!(deferred, Vec::new(), "no timing for the abandoned capture");
+}
+
+#[test]
+fn trace_on_frame_capture_is_retried_when_its_window_is_replaced() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    present(&mut tracer, &mut backend, TEMPORARY, 2);
+    assert_eq!(tracer.capturing_scope(), Some(TEMPORARY));
+
+    let done = (0..400)
+        .find_map(|_| present(&mut tracer, &mut backend, REPLACEMENT, 2))
+        .expect("retry completes on the new window");
+    assert_eq!(done.hwnd, REPLACEMENT.hwnd);
+    assert_eq!(done.capture.frame, 2);
+}
+
+#[test]
+fn trace_on_frame_fires_after_a_temporary_first_window() {
+    for trace_on_frame in [1, 2, 300] {
+        let mut tracer = FrameTracer::default();
+        let mut backend = MockGlBackend::default();
+        // A failed present attaches the scope without counting a frame.
+        tracer.on_present_swap(
+            TEMPORARY,
+            false,
+            640,
+            480,
+            false,
+            true,
+            trace_on_frame,
+            &mut backend,
+            CoverageReport::default(),
+        );
+
+        let done = (0..1_000)
+            .find_map(|_| present(&mut tracer, &mut backend, REPLACEMENT, trace_on_frame))
+            .expect("trace_on_frame fires on the lasting window");
+        assert_eq!(done.hwnd, REPLACEMENT.hwnd);
+        assert_eq!(done.capture.frame, trace_on_frame);
+        assert!(tracer.is_trace_on_frame_fired());
+    }
+}
+
+#[test]
+fn a_window_that_still_presents_keeps_its_capture_scope() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    // The other window presents far more often, but never long enough alone.
+    for _ in 0..10 {
+        present(&mut tracer, &mut backend, TEMPORARY, 0);
+        for _ in 0..200 {
+            present(&mut tracer, &mut backend, REPLACEMENT, 0);
+        }
+    }
+    assert_eq!(tracer.scope(), Some(TEMPORARY));
+    assert_eq!(tracer.scoped_frame_count(), 10);
+}
+
+#[test]
+fn scope_adoption_counts_successful_foreign_presents_only_and_is_reported_once() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    let third = PresentScope {
+        hglrc: 0x30,
+        hwnd: 0x33,
+    };
+    present_with_key(&mut tracer, &mut backend, TEMPORARY, 0, true);
+    // Two other windows add up to one present short of the limit.
+    for i in 1..MAX_FOREIGN_PRESENTS {
+        let scope = if i % 2 == 0 { REPLACEMENT } else { third };
+        present(&mut tracer, &mut backend, scope, 0);
+    }
+    for _ in 0..10 {
+        tracer.on_present_swap(
+            REPLACEMENT,
+            false,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+    }
+    assert_eq!(tracer.capturing_scope(), Some(TEMPORARY));
+    assert_eq!(tracer.take_scope_adoption(), None);
+
+    present(&mut tracer, &mut backend, REPLACEMENT, 0);
+    assert_eq!(tracer.scope(), Some(REPLACEMENT));
+    assert_eq!(
+        tracer.take_scope_adoption(),
+        Some(ScopeAdoption {
+            abandoned_capture: true
+        })
+    );
+    present(&mut tracer, &mut backend, REPLACEMENT, 0);
+    assert_eq!(tracer.take_scope_adoption(), None);
+
+    // Leaving an idle window is reported without an abandoned capture.
+    for _ in 0..MAX_FOREIGN_PRESENTS {
+        present(&mut tracer, &mut backend, third, 0);
+    }
+    assert_eq!(
+        tracer.take_scope_adoption(),
+        Some(ScopeAdoption {
+            abandoned_capture: false
+        })
+    );
+}
+
+#[test]
+fn a_completed_trace_on_frame_is_not_repeated_on_another_window() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    present(&mut tracer, &mut backend, TEMPORARY, 2);
+    assert!(present(&mut tracer, &mut backend, TEMPORARY, 2).is_some());
+    for _ in 0..MAX_FOREIGN_PRESENTS + 10 {
+        assert!(present(&mut tracer, &mut backend, REPLACEMENT, 2).is_none());
+    }
+    assert_eq!(tracer.state(), TracerState::Idle);
+    assert_eq!(tracer.scope(), Some(REPLACEMENT));
+}

@@ -215,16 +215,21 @@ fn maybe_log_disabled_warning<W: FnOnce()>(loaded: &LoadedConfig, on_disabled_wa
 }
 
 /// Shared dispatch control flow for `wglMakeCurrent`.
-pub fn dispatch_wgl_make_current<F, W, C>(
+///
+/// `refresh_context` runs after every call while enabled, even a failed one
+/// (ADR 0002 §2), and never while disabled.
+pub fn dispatch_wgl_make_current<F, W, R, C>(
     loaded: &LoadedConfig,
     hglrc_id: usize,
     real_call: F,
     on_disabled_warning: W,
+    refresh_context: R,
     on_active_context: C,
 ) -> i32
 where
     F: FnOnce() -> i32,
     W: FnOnce(),
+    R: FnOnce(),
     C: FnOnce(usize),
 {
     let result = real_call();
@@ -232,6 +237,7 @@ where
         maybe_log_disabled_warning(loaded, on_disabled_warning);
         return result;
     }
+    refresh_context();
     if result != 0 && hglrc_id != 0 {
         on_active_context(hglrc_id);
     }
@@ -685,6 +691,7 @@ mod platform {
                             coverage,
                         );
                         let scope_mismatch = t.take_scope_mismatch_warning();
+                        let adoption = t.take_scope_adoption();
                         if done.is_none() && has_pending_timings {
                             deferred.extend(t.poll_deferred_timings(present_scope, &mut backend));
                         }
@@ -695,15 +702,29 @@ mod platform {
                         {
                             TRACE_ON_FRAME_DONE.store(true, Ordering::Relaxed);
                         }
-                        Some((done, deferred, scope_mismatch))
+                        Some((done, deferred, scope_mismatch, adoption))
                     })();
 
-                    if let Some((maybe_completed, deferred, scope_mismatch)) = maybe_out {
+                    if let Some((maybe_completed, deferred, scope_mismatch, adoption)) = maybe_out {
+                        if let Some(adoption) = adoption {
+                            let capture = if adoption.abandoned_capture {
+                                "; the capture in progress was abandoned"
+                            } else {
+                                ""
+                            };
+                            logging::log(
+                                LogLevel::Warn,
+                                &format!(
+                                    "frame tracer switched to scope hglrc={:#x} hwnd={:#x} because its window stopped presenting{capture}",
+                                    present_scope.hglrc, present_scope.hwnd
+                                ),
+                            );
+                        }
                         if scope_mismatch {
                             logging::log(
                                 LogLevel::Warn,
                                 &format!(
-                                    "frame tracer ignoring presents from secondary scope hglrc={:#x} hwnd={:#x}; press trace hotkey while focused on that window to switch",
+                                    "frame tracer ignoring presents from secondary scope hglrc={:#x} hwnd={:#x}; press trace hotkey while focused on that window to switch, or the tracer switches by itself if its window stops presenting",
                                     present_scope.hglrc, present_scope.hwnd
                                 ),
                             );
@@ -734,13 +755,13 @@ mod platform {
         let _real_error = LastErrorGuard::capture();
 
         let res = catch_unwind(AssertUnwindSafe(|| {
-            gl_dispatch::refresh_current_context();
             let loaded = global_config();
             dispatch_wgl_make_current(
                 loaded,
                 hglrc as usize,
                 || result,
                 logging::ensure_startup_logged,
+                gl_dispatch::refresh_current_context,
                 |id| {
                     if loaded.config.log_level < LogLevel::Info {
                         return;
@@ -920,7 +941,12 @@ mod platform {
                 r
             },
             || {
-                if catch_unwind(AssertUnwindSafe(gl_dispatch::refresh_current_context)).is_err() {
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    if is_enabled(&global_config().config) {
+                        gl_dispatch::refresh_current_context();
+                    }
+                }));
+                if res.is_err() {
                     disable_after_panic("wglDeleteContext");
                 }
             },
@@ -1399,6 +1425,7 @@ mod tests {
         let warn_off = loaded_cfg(false, Some("config.toml not found; rtZwift is disabled"));
 
         let mut warned = false;
+        let mut refreshed = false;
         let mut active = false;
         assert_eq!(
             dispatch_wgl_make_current(
@@ -1406,11 +1433,13 @@ mod tests {
                 0x1234,
                 || 1,
                 || warned = true,
+                || refreshed = true,
                 |_| active = true
             ),
             1
         );
         assert!(!warned);
+        assert!(!refreshed, "no context tracking while disabled");
         assert!(!active);
 
         assert_eq!(
@@ -1439,6 +1468,22 @@ mod tests {
             0xDEAD_BEEF
         );
         assert!(proc_warned);
+    }
+
+    #[test]
+    fn failed_make_current_still_refreshes_the_context_when_enabled() {
+        let enabled = loaded_cfg(true, None);
+        let mut refreshed = false;
+        let result = dispatch_wgl_make_current(
+            &enabled,
+            0x1234,
+            || 0,
+            || panic!("no warning"),
+            || refreshed = true,
+            |_| panic!("no active context"),
+        );
+        assert_eq!(result, 0);
+        assert!(refreshed);
     }
 
     #[test]

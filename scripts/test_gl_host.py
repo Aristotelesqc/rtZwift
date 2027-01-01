@@ -87,6 +87,11 @@ class Case:
     without_extension: str | None = None
     # The case fails when its known failure stops happening.
     known_failure: KnownFailure | None = None
+    # How often the tracer must leave a window that stopped presenting. Each
+    # switch in these cases also abandons the capture that was running there.
+    window_switches: int = 0
+    # Timestamp pairs that the traced context lost to an abandoned capture.
+    missed_timings: int = 0
 
 
 GL33 = {"MESA_GL_VERSION_OVERRIDE": "3.3COMPAT"}
@@ -122,6 +127,9 @@ CASES = [
     Case("hostile-readback-state", "hostile"),
     Case("private-labels", "labels"),
     Case("overlay-plane-swap", "overlay_swap"),
+    Case("replaced-window", "replaced_window", window_switches=1, missed_timings=1),
+    Case("replaced-window-and-context", "replaced_context", window_switches=1),
+    Case("kept-window", "kept_window"),
     Case("forward-compatible-3.1", "fbo", (3, 1), 0, FORWARD_COMPATIBLE, {"MESA_GL_VERSION_OVERRIDE": "3.1"}),
     Case("array-layer-3.3", "array", (3, 3), mesa_env=GL33),
     Case("cube-face-3.3", "cube", (3, 3), mesa_env=GL33),
@@ -273,6 +281,7 @@ class Host:
         self.present_max: float | None = None
 
         user32, gdi32 = c.WinDLL("user32"), c.WinDLL("gdi32")
+        self.user32, self.gdi32 = user32, gdi32
         gl = c.WinDLL(dll)
         for name, (ret, *args) in EXPORTS.items():
             fn = getattr(gl, name)
@@ -284,16 +293,8 @@ class Host:
         gdi32.ChoosePixelFormat.argtypes = [PTR, PTR]
         gdi32.SetPixelFormat.argtypes = [PTR, INT, PTR]
 
-        # WS_OVERLAPPEDWINDOW | WS_VISIBLE
-        window = user32.CreateWindowExW(0, "STATIC", "rtz-gl-host", 0x10CF0000, 0, 0, 200, 200, None, None, None, None)
-        self.dc = user32.GetDC(window)
-        # PIXELFORMATDESCRIPTOR: version 1, window | OpenGL | double buffer,
-        # 32-bit color, 24-bit depth, 8-bit stencil.
-        pfd = (BYTE * 40)()
-        pfd[0], pfd[2], pfd[4], pfd[9], pfd[23], pfd[24] = 40, 1, 0x25, 32, 24, 8
-        chosen = gdi32.ChoosePixelFormat(self.dc, pfd)
-        if not chosen or not gdi32.SetPixelFormat(self.dc, chosen, pfd):
-            raise RuntimeError("no usable pixel format")
+        self.contexts: list[int] = []
+        self.window, self.dc = self.new_window()
         self.ctx = self.wglCreateContext(self.dc)
         if not self.ctx or not self.wglMakeCurrent(self.dc, self.ctx):
             raise RuntimeError("no legacy GL context")
@@ -310,6 +311,28 @@ class Host:
         self._create_program()
         self.glViewport(0, 0, SIZE, SIZE)
 
+    def new_window(self) -> tuple[int, int]:
+        """Create a window and return its handle and device context."""
+        # WS_OVERLAPPEDWINDOW | WS_VISIBLE
+        window = self.user32.CreateWindowExW(0, "STATIC", "rtz-gl-host", 0x10CF0000, 0, 0, 200, 200, None, None, None, None)
+        dc = self.user32.GetDC(window)
+        # PIXELFORMATDESCRIPTOR: version 1, window | OpenGL | double buffer,
+        # 32-bit color, 24-bit depth, 8-bit stencil.
+        pfd = (BYTE * 40)()
+        pfd[0], pfd[2], pfd[4], pfd[9], pfd[23], pfd[24] = 40, 1, 0x25, 32, 24, 8
+        chosen = self.gdi32.ChoosePixelFormat(dc, pfd)
+        if not chosen or not self.gdi32.SetPixelFormat(dc, chosen, pfd):
+            raise RuntimeError("no usable pixel format")
+        return window, dc
+
+    def show(self, target: tuple[int, int], ctx: int | None = None) -> None:
+        """Draw to and present another window from now on."""
+        self.errors += [f"leaving a window: {code:#x}" for code in self.drain()]
+        self.window, self.dc = target
+        self.ctx = ctx or self.ctx
+        if not self.wglMakeCurrent(self.dc, self.ctx):
+            raise RuntimeError("the driver refused another window")
+
     def _modern(self, name: str):
         ret, *args = MODERN[name]
         address = self.wglGetProcAddress(name.encode())
@@ -318,6 +341,24 @@ class Host:
         return c.WINFUNCTYPE(ret, *args)(address)
 
     def _create_requested_context(self) -> None:
+        legacy, self.ctx = self.ctx, self._new_context(None)
+        if not self.wglMakeCurrent(self.dc, self.ctx):
+            raise RuntimeError("the driver refused to use the requested context")
+        self.wglDeleteContext(legacy)
+
+    def second_context(self) -> int:
+        """A context that shares objects with the first and can `paint`. The
+        first context is current again afterwards."""
+        here, first = (self.window, self.dc), self.ctx
+        second = self._new_context(first)
+        self.show(here, second)
+        self.glBindVertexArray(self.gen(self.glGenVertexArrays))
+        self.glUseProgram(self.program)
+        self.glViewport(0, 0, SIZE, SIZE)
+        self.show(here, first)
+        return second
+
+    def _new_context(self, share: int | None) -> int:
         create = self._modern("wglCreateContextAttribsARB")
         if create is None:
             raise RuntimeError("wglCreateContextAttribsARB is missing: this is not a modern GL driver")
@@ -325,11 +366,11 @@ class Host:
         attribs = [0x2091, major, 0x2092, minor, 0x2094, self.case.flags]
         if self.case.profile:
             attribs += [0x9126, self.case.profile]
-        ctx = create(self.dc, None, (INT * (len(attribs) + 1))(*attribs, 0))
-        if not ctx or not self.wglMakeCurrent(self.dc, ctx):
+        ctx = create(self.dc, share, (INT * (len(attribs) + 1))(*attribs, 0))
+        if not ctx:
             raise RuntimeError(f"the driver refused a {major}.{minor} context")
-        self.wglDeleteContext(self.ctx)
-        self.ctx = ctx
+        self.contexts.append(ctx)
+        return ctx
 
     def _require_context(self) -> None:
         if self.version < self.case.version:
@@ -483,9 +524,14 @@ class Host:
         if not self.wglSwapBuffers(self.dc):
             raise RuntimeError(f"{where} failed, Windows error {c.GetLastError()}")
 
+    def fail_to_present(self) -> None:
+        if self.wglSwapBuffers(None):
+            raise RuntimeError("a present without a window succeeded")
+
     def close(self) -> None:
         self.wglMakeCurrent(None, None)
-        self.wglDeleteContext(self.ctx)
+        for ctx in self.contexts:
+            self.wglDeleteContext(ctx)
 
 
 # Each scene is a generator with three parts: set-up, the traced frame 2, then
@@ -728,6 +774,65 @@ def scene_overlay_swap(h: Host):
     yield
 
 
+# MAX_FOREIGN_PRESENTS in src/tracer/mod.rs. In trace mode, a capture starts on
+# the first window after swap 1, so these scenes begin with one in progress.
+FOREIGN_PRESENTS = 300
+
+
+def present_filler(h: Host) -> None:
+    # Unlike the traced image, so that a switch one present too early or too
+    # late fails the `final_image` or `trace_file` check.
+    h.paint(60)
+    h.present("filler present")
+
+
+def scene_replaced_window(h: Host):
+    """The same context moves to a new window. Nothing deletes a context."""
+    yield
+    h.show(h.new_window())
+    for index in range(FOREIGN_PRESENTS):
+        if index == 100:
+            h.fail_to_present()  # Must not count.
+        present_filler(h)
+    h.paint(200)
+    h.present_max = 200
+    h.read("window", 0, 200)
+    yield
+
+
+def scene_replaced_context(h: Host):
+    """Two other windows, one with its own context, present in turn."""
+    yield
+    first = h.ctx
+    targets = [(h.new_window(), first), (h.new_window(), h.second_context())]
+    for index in range(FOREIGN_PRESENTS):
+        h.show(*targets[index % 2])
+        present_filler(h)
+    h.paint(200)
+    h.present_max = 200
+    h.read("window", 0, 200)
+    yield
+
+
+def scene_kept_window(h: Host):
+    """One present short of a switch, then the first window presents again."""
+    yield
+    first, other = (h.window, h.dc), h.new_window()
+    h.show(other)
+    h.fail_to_present()
+    for _ in range(FOREIGN_PRESENTS - 1):
+        present_filler(h)
+    h.show(first)
+    h.paint(200)
+    h.present_max = 200
+    h.read("window", 0, 200)
+    yield
+    # The trace is complete: losing its window now must not repeat it.
+    h.show(other)
+    for _ in range(FOREIGN_PRESENTS + 5):
+        present_filler(h)
+
+
 # Lower left, lower right, upper left, upper right, center: all different.
 DEPTHS = {(0, 0): 0.1, (SIZE - 1, 0): 0.2, (0, SIZE - 1): 0.3, (SIZE - 1, SIZE - 1): 0.4, (SIZE // 2, SIZE // 2): 0.9}
 
@@ -830,6 +935,7 @@ def child_main(argv: list[str]) -> int:
         if fault == "pixels":
             damage(host, fault)
         host.checkpoint("before swap 2")
+        result["window"] = host.window
         host.present("swap 2")
         if fault not in ("none", "pixels", "late_exit", "lost_log", "lost_trace"):
             damage(host, fault)
@@ -982,10 +1088,20 @@ def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | 
     if mode == "idle" and result["traces"]:
         failed["trace_file"] = "a trace was written without being requested"
     if mode == "trace":
+        switches = [line for line in (result["log"] or "").splitlines() if "frame tracer switched to scope" in line]
+        window = f"hwnd={result['window']:#x} "
+        if len(switches) != case.window_switches:
+            failed["window_switches"] = f"{len(switches)} logged, expected {case.window_switches}"
+        elif any(window not in line or "capture in progress was abandoned" not in line for line in switches):
+            failed["window_switches"] = "the log names another window or no abandoned capture"
         if len(result["traces"]) != 1:
             failed["trace_file"] = f"expected one trace, found {len(result['traces'])}"
         elif "truncated=false" not in result["traces"][0]:
             failed["trace_file"] = "the trace is truncated"
+        elif not re.search(rf"^frame=2 .*\b{window}", result["traces"][0], re.M):
+            failed["trace_file"] = "the trace is not frame 2 of the window that presented it"
+        elif f" missed_samples={case.missed_timings} " not in result["traces"][0]:
+            failed["gpu_timing"] = f"expected {case.missed_timings} missed timing(s)"
         elif case.presents and (problem := final_image_problem(result["traces"][0], result["present_max"])):
             failed["final_image"] = problem
         elif case.scene == "depth" and (problem := depth_problem(result["traces"][0])):
@@ -1110,12 +1226,12 @@ def judge_self_test() -> bool:
     known = KnownFailure("final_image", "was not sampled", "self-test")
     case = Case("self-test", "window", known_failure=known)
     child = {"errors": [], "expectation_errors": [], "pixels": {}, "state": {}, "log": None, "traces": []}
-    child.update(missing_output=[], window_readable=False, present_max=200)
+    child.update(missing_output=[], window_readable=False, present_max=200, window=1)
     stats = "seq=1 reason=BeforePresent fbo=0 color_stats=Some(ColorStats { max: 0.0 })"
 
     def report(trace: str) -> dict:
         results = {mode: dict(child) for mode in MODES}
-        results["trace"]["traces"] = [f"truncated=false\n{trace}\n"]
+        results["trace"]["traces"] = [f"frame=2 hwnd=0x1 truncated=false\n missed_samples=0 \n{trace}\n"]
         return judge_case(case, results, None)
 
     expected = report("")

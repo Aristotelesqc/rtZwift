@@ -3,7 +3,8 @@
 //! Strictly implements ADR 0002 §2–§3:
 //! - Stores `Arc<ModernGlTable>` per `HGLRC` with a global generation counter.
 //! - Lock-free thread-local dispatch cache holding `Arc<ModernGlTable>` (never a
-//!   raw pointer into the global `HashMap`), cloned only on context/epoch change.
+//!   raw pointer into the global `HashMap`). Warm wrapper calls borrow it; only
+//!   a context/epoch change or active tracing clones the `Arc`.
 //! - Always refreshes `CURRENT_HGLRC` from the real `wglGetCurrentContext()`.
 //! - Pre-forward `wglDeleteContext(hglrc)` teardown: deletes proxy GL objects
 //!   before forwarding only when `hglrc` is current; evicts CPU-side map entries
@@ -274,6 +275,17 @@ struct TlsDispatchCache {
     table: Option<Arc<ModernGlTable>>,
 }
 
+impl TlsDispatchCache {
+    /// Borrows the cached table if it is still valid for `generation`.
+    #[inline]
+    fn hit(&self, generation: u64) -> Option<(usize, &Arc<ModernGlTable>)> {
+        if self.hglrc == 0 || self.generation != generation {
+            return None;
+        }
+        self.table.as_ref().map(|table| (self.hglrc, table))
+    }
+}
+
 /// Injectable registry holding per-context `Arc<ModernGlTable>` instances.
 pub struct DispatchRegistry {
     tables: Mutex<HashMap<usize, Arc<ModernGlTable>>>,
@@ -419,32 +431,33 @@ pub fn set_tls_current_hglrc(hglrc: usize) {
     });
 }
 
-/// Checks only the lock-free TLS dispatch cache against the global generation.
-/// Never calls `wglGetCurrentContext()` or acquires a mutex.
+/// Runs `f` on the cached table if the lock-free TLS dispatch cache matches the
+/// global generation. Never clones the `Arc`, calls `wglGetCurrentContext()`,
+/// or acquires a mutex.
+///
+/// The cache stays borrowed while `f` runs, so `f` must not refresh it.
 #[inline]
-pub fn current_table_tls_hit() -> Option<(usize, Arc<ModernGlTable>)> {
+fn with_tls_hit<R>(f: impl FnOnce(usize, &Arc<ModernGlTable>) -> R) -> Option<R> {
     let gen = registry().generation();
     TLS_CACHE
         .try_with(|cell| {
             let cache = cell.try_borrow().ok()?;
-            if cache.hglrc != 0 && cache.generation == gen {
-                return cache.table.as_ref().map(|t| (cache.hglrc, Arc::clone(t)));
-            }
-            None
+            cache.hit(gen).map(|(hglrc, table)| f(hglrc, table))
         })
         .ok()
         .flatten()
 }
 
-/// Returns the cached `Arc<ModernGlTable>` for the current thread's `HGLRC`,
-/// cloning the `Arc` only when context or registry generation changes.
+/// Returns an owned `Arc<ModernGlTable>` for the current thread's `HGLRC`, for
+/// callers that keep the table while running GL or proxy work. Per-call warm
+/// paths use [`with_tls_hit`] instead.
 ///
 /// `hglrc_fallback` is evaluated lazily only on a TLS cache miss, so warm hits
 /// never call `wglGetCurrentContext()`.
 pub fn current_table<F: FnOnce() -> usize>(
     hglrc_fallback: F,
 ) -> Option<(usize, Arc<ModernGlTable>)> {
-    if let Some(hit) = current_table_tls_hit() {
+    if let Some(hit) = with_tls_hit(|hglrc, table| (hglrc, Arc::clone(table))) {
         return Some(hit);
     }
     let hglrc = hglrc_fallback();
@@ -557,10 +570,8 @@ mod platform {
     #[inline]
     fn resolve_modern_slot(id: ModernProcId) -> Option<NonNull<c_void>> {
         // Warm TLS hit: lock-free and guard-free (no LastErrorGuard, no wglGetCurrentContext).
-        if let Some((_, table)) = current_table_tls_hit() {
-            if let Some(ptr) = table.load_modern(id) {
-                return Some(ptr);
-            }
+        if let Some(ptr) = with_tls_hit(|_, table| table.load_modern(id)).flatten() {
+            return Some(ptr);
         }
         // Cold TLS or slot miss: preserve GetLastError and contain panics.
         let _err = LastErrorGuard::capture();
@@ -575,10 +586,12 @@ mod platform {
 
     #[inline]
     fn set_current_conditional_render(active: bool) {
-        if let Some((_, table)) = current_table_tls_hit() {
+        let warm = with_tls_hit(|_, table| {
             table
                 .conditional_render_active
                 .store(active, Ordering::Release);
+        });
+        if warm.is_some() {
             return;
         }
         let _err = LastErrorGuard::capture();
@@ -1713,6 +1726,21 @@ mod tests {
     }
 
     #[test]
+    fn warm_tls_hit_borrows_the_table_without_cloning_its_arc() {
+        let table = Arc::new(ModernGlTable::default());
+        let cache = TlsDispatchCache {
+            hglrc: 0x51_0003,
+            generation: 7,
+            table: Some(Arc::clone(&table)),
+        };
+        let (hglrc, hit) = cache.hit(7).expect("warm hit");
+        assert_eq!(hglrc, 0x51_0003);
+        assert!(Arc::ptr_eq(hit, &table));
+        assert_eq!(Arc::strong_count(&table), 2, "only this test and the cache");
+        assert!(cache.hit(8).is_none(), "stale generation");
+    }
+
+    #[test]
     fn tls_helpers_do_not_panic_during_thread_teardown() {
         const TEARDOWN_HGLRC: usize = 0x51_00FF;
         let ran = Arc::new(AtomicBool::new(false));
@@ -1723,7 +1751,7 @@ mod tests {
         impl Drop for TeardownProbe {
             fn drop(&mut self) {
                 if let Some(flag) = self.0.take() {
-                    let _ = current_table_tls_hit();
+                    let _ = with_tls_hit(|_, _| ());
                     set_tls_current_hglrc(TEARDOWN_HGLRC);
                     set_tls_current_hglrc(0);
                     flag.store(true, Ordering::Release);
@@ -1742,7 +1770,7 @@ mod tests {
                 cell.borrow_mut().0 = Some(ran_thread);
             });
             set_tls_current_hglrc(TEARDOWN_HGLRC);
-            assert!(current_table_tls_hit().is_some());
+            assert!(with_tls_hit(|_, _| ()).is_some());
         });
 
         handle

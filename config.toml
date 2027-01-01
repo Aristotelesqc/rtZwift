@@ -35,5 +35,7 @@ trace_hotkey = ""
 # Optional deterministic one-shot frame trace trigger for automated tests.
 # 0 = off (default). N = 1 captures the swap-1 boundary snapshot once;
 # N >= 2 arms at swap N - 1 to capture frame N's draw calls through swap N.
+# Frames are counted per window, and start again at 1 if the tracer has to leave
+# a window that stopped presenting (after 300 presents of another window).
 # Invalid values fail closed to 0 (off).
 trace_on_frame = 0

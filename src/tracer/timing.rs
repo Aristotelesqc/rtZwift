@@ -110,12 +110,16 @@ impl TimestampRing {
     where
         E: FnOnce(usize) -> Option<(u32, u32)>,
     {
-        if self
-            .slot_states
-            .iter()
-            .any(|s| matches!(s, QuerySlotState::Active { .. }))
-        {
-            return;
+        for state in &mut self.slot_states {
+            match *state {
+                QuerySlotState::Active { capture: open } if open == capture => return,
+                // Its capture was abandoned, so nothing will ever close this span.
+                QuerySlotState::Active { .. } => {
+                    *state = QuerySlotState::Free;
+                    self.missed_samples += 1;
+                }
+                QuerySlotState::Free | QuerySlotState::Pending { .. } => {}
+            }
         }
         self.query_buffer_object_supported = qbo_supported;
         let Some(slot) = self
