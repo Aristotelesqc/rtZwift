@@ -110,6 +110,7 @@ const STARTS: &[&str] = &[
     "",
     "enabled = true\n",
     "\u{feff}",
+    "zz = 1\n",
     "\u{feff}\u{feff}enabled = false\n",
 ];
 const LINE_ENDS: &[&str] = &["\n", "\r\n", " # c\n", "", "\n\n", "\r", "\t\n"];

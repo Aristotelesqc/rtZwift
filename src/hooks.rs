@@ -1282,13 +1282,12 @@ mod tests {
     use crate::config::Config;
 
     fn loaded_cfg(enabled: bool, warning: Option<&str>) -> LoadedConfig {
-        LoadedConfig {
-            config: Config {
-                enabled,
-                ..Config::default()
-            },
+        let mut loaded = LoadedConfig {
+            config: Config::default(),
             warning: warning.map(str::to_owned),
-        }
+        };
+        loaded.config.enabled = enabled;
+        loaded
     }
 
     #[test]

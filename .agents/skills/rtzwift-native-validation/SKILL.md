@@ -16,7 +16,7 @@ Governing rules are in [AGENTS.md](../../../AGENTS.md) and [docs/agents/pr-workf
 
 ## Frame traces and GPU profiling
 
-- When capturing an OpenGL frame trace (`trace_hotkey` or `trace_on_frame` in `config.toml`, both off by default; Zwift already uses `F9` and `F10`) or RenderDoc capture, move each `rtzwift-frame-trace-f<N>.txt` aside before the next run, because a run that captures the same frame number overwrites it. Test across representative scenes:
+- When capturing an OpenGL frame trace (`trace_hotkey` or `trace_on_frame` in `config.toml`, both off by default; Zwift already uses `F9` and `F10`) or RenderDoc capture, note which trace file each run produced. A trace never overwrites an earlier one: capturing the same frame number again creates `rtzwift-frame-trace-f<N>-2.txt`, then `-3`, and so on, so `rtzwift-frame-trace-f<N>.txt` may come from an earlier run. Test across representative scenes:
   1. Bright daytime road (e.g., Watopia)
   2. Dense foliage / shaded section (e.g., Watopia Jungle or Titans Grove)
   3. Night / emissive lighting (e.g., Makuri Islands Neokyo)
