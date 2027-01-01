@@ -35,6 +35,8 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
+from output_wait import SETTLE_SECONDS, wait_for_text
+
 REPORT_VERSION = 1
 SIZE = 64
 CORE, COMPAT = 1, 2
@@ -46,6 +48,14 @@ MODES = {
     "disabled": "enabled = false\n",
     "idle": "enabled = true\n",
     "trace": "enabled = true\ntrace_on_frame = 2\n",
+}
+
+# What the proxy must have written before a child exits. The writer threads die
+# with the process. [coverage] is the last section of a trace.
+STARTUP_LOG = ("rtzwift.log", ["initialized (enabled=true"])
+EXPECTED_OUTPUT = {
+    "idle": [STARTUP_LOG],
+    "trace": [STARTUP_LOG, ("rtzwift-frame-trace-f2.txt", ["[coverage]", "unwrapped_wgl_proc_count="])],
 }
 
 # --------------------------------------------------------------------------
@@ -116,12 +126,7 @@ CASES = [
     Case("array-layer-3.3", "array", (3, 3), mesa_env=GL33),
     Case("cube-face-3.3", "cube", (3, 3), mesa_env=GL33),
     Case("cube-face-without-dsa", "cube", (3, 3), mesa_env=NO_DSA, without_extension=DSA),
-    # The third corner is reported as the center.
-    Case(
-        "depth-samples",
-        "depth",
-        presents=False,
-    ),
+    Case("depth-samples", "depth", presents=False),
 ]
 
 # --------------------------------------------------------------------------
@@ -804,10 +809,15 @@ def damage(h: Host, kind: str) -> None:
 
 
 LATE_EXIT_CODE = 17
+# Self-test only: the proxy really never writes what the mode expects.
+LOSSY_CONFIGS = {
+    "lost_log": 'enabled = true\nlog_level = "off"\n',
+    "lost_trace": "enabled = true\n",
+}
 
 
 def child_main(argv: list[str]) -> int:
-    dll, case_name, fault = argv
+    dll, case_name, mode, fault = argv
     case = next(case for case in CASES if case.name == case_name)
     result: dict = {}
     try:
@@ -821,7 +831,7 @@ def child_main(argv: list[str]) -> int:
             damage(host, fault)
         host.checkpoint("before swap 2")
         host.present("swap 2")
-        if fault not in ("none", "pixels", "late_exit"):
+        if fault not in ("none", "pixels", "late_exit", "lost_log", "lost_trace"):
             damage(host, fault)
         host.checkpoint("after swap 2")
         next(frames, None)
@@ -835,7 +845,10 @@ def child_main(argv: list[str]) -> int:
             window_readable=host.window_readable,
             present_max=host.present_max,
         )
-        time.sleep(0.35)  # Let the proxy's writer thread finish the trace file.
+        # The working directory is the case directory, beside the proxy.
+        problems = [wait_for_text(name, expected) for name, expected in EXPECTED_OUTPUT.get(mode, [])]
+        result["missing_output"] = [problem for problem in problems if problem]
+        time.sleep(SETTLE_SECONDS)  # Unwanted output must have time to appear.
     except Unavailable as reason:
         result["unavailable"] = str(reason)
     except Exception as error:  # noqa: BLE001 - reported by the parent
@@ -870,12 +883,13 @@ def run_child(options: Options, case: Case, mode: str, fault: str = "none") -> d
     dll = options.system_dll
     if MODES[mode] is not None:
         shutil.copy2(options.proxy_dll, case_dir / "opengl32.dll")
-        (case_dir / "config.toml").write_text(MODES[mode], encoding="ascii")
+        config = LOSSY_CONFIGS.get(fault, MODES[mode])
+        (case_dir / "config.toml").write_text(config, encoding="ascii")
         dll = child_path(case_dir / "opengl32.dll")
     script = child_path(pathlib.Path(__file__).resolve())
     try:
         process = subprocess.run(
-            [*options.child_python, "-B", script, "--child", dll, case.name, fault],
+            [*options.child_python, "-B", script, "--child", dll, case.name, mode, fault],
             cwd=case_dir,
             env={**os.environ, **case.mesa_env},
             stdin=subprocess.DEVNULL,
@@ -956,6 +970,8 @@ def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | 
     if result["pixels"] != stock["pixels"]:
         changed = [name for name in stock["pixels"] if result["pixels"].get(name) != stock["pixels"][name]]
         failed["pixels"] = f"different from stock: {changed}"
+    if result["missing_output"]:
+        failed["output"] = "; ".join(result["missing_output"])
     text = (result["log"] or "") + "".join(result["traces"])
     if CANARY in text:
         failed["privacy"] = "a debug label from the application was recorded"
@@ -1048,6 +1064,8 @@ SELF_TEST = {
     "crash": "survives",
     "hang": "survives",
     "late_exit": "survives",
+    "lost_log": "output",
+    "lost_trace": "output",
     "none": None,
 }
 
@@ -1064,17 +1082,18 @@ def self_test(options: Options, jobs: int) -> int:
         pixel_case = next(case for case in CASES if case.name == "fifteen-draws-then-named-blit")
         pixel_stock_future = pool.submit(run_child, options, pixel_case, "stock")
         futures = {}
+        modes = {fault: "trace" if fault == "lost_trace" else "idle" for fault in SELF_TEST}
         for fault in SELF_TEST:
             target = pixel_case if fault == "pixels" else case
             chosen = quick if fault == "hang" else options
-            futures[fault] = pool.submit(run_child, chosen, target, "idle", fault)
+            futures[fault] = pool.submit(run_child, chosen, target, modes[fault], fault)
         for fault, check in SELF_TEST.items():
             target, reference = (pixel_case, pixel_stock_future) if fault == "pixels" else (case, stock_future)
             stock = reference.result()
             if problem := judge_stock(stock):
                 print(f"FAILED        self-test reference: {problem}")
                 return 1
-            failed = judge(target, "idle", futures[fault].result(), stock, None)
+            failed = judge(target, modes[fault], futures[fault].result(), stock, None)
             caught = check in failed if check else not failed
             problems += not caught
             print(f"{'PASSED' if caught else 'FAILED':14}self-test {fault}: {failed or 'no failure reported'}")
@@ -1091,7 +1110,7 @@ def judge_self_test() -> bool:
     known = KnownFailure("final_image", "was not sampled", "self-test")
     case = Case("self-test", "window", known_failure=known)
     child = {"errors": [], "expectation_errors": [], "pixels": {}, "state": {}, "log": None, "traces": []}
-    child.update(window_readable=False, present_max=200)
+    child.update(missing_output=[], window_readable=False, present_max=200)
     stats = "seq=1 reason=BeforePresent fbo=0 color_stats=Some(ColorStats { max: 0.0 })"
 
     def report(trace: str) -> dict:
