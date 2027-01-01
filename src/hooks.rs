@@ -35,10 +35,36 @@ pub fn set_tracing_mask(active: bool) {
 }
 
 /// Permanently clears all active hook work bits for the session after a panic.
-pub fn disable_after_panic() {
-    SESSION_PANICKED.store(true, Ordering::Release);
+/// The first panic leaves one error line naming `hook`.
+pub fn disable_after_panic(hook: &'static str) {
+    let first = !SESSION_PANICKED.swap(true, Ordering::AcqRel);
     HOT_HOOK_MASK.store(0, Ordering::Release);
     crate::tracer::disable_tracing_after_panic();
+    if first {
+        report_hook_panic(hook, |line| {
+            crate::logging::log(crate::config::LogLevel::Error, line);
+        });
+    }
+}
+
+/// Name of the hook that owns the closure type `F`, without its wrapper prefix.
+/// Lets shared trace helpers name their caller without a parameter at each call.
+pub fn hook_name_of<F>() -> &'static str {
+    let path = core::any::type_name::<F>().trim_end_matches("::{{closure}}");
+    let name = path.rsplit("::").next().unwrap_or(path);
+    name.strip_prefix("rtz_hook_")
+        .or_else(|| name.strip_prefix("wrap_"))
+        .unwrap_or(name)
+}
+
+/// Never includes the panic message, which could carry host text. Contains any
+/// panic of `log`, because callers are already handling one at the FFI boundary.
+fn report_hook_panic(hook: &str, log: impl FnOnce(&str)) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        log(&format!(
+            "internal panic in {hook}; frame tracing is off until restart"
+        ));
+    }));
 }
 
 /// Tracks distinct `HGLRC` handles seen on `wglMakeCurrent` and on presentation
@@ -407,7 +433,7 @@ mod platform {
             }
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic(hook_name_of::<F>());
         }
     }
 
@@ -438,7 +464,7 @@ mod platform {
             }
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic(hook_name_of::<F>());
         }
     }
 
@@ -559,7 +585,7 @@ mod platform {
             }
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic("prepare_present_sample");
         }
     }
 
@@ -730,7 +756,7 @@ mod platform {
             );
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic("wglMakeCurrent");
         }
 
         result
@@ -763,7 +789,7 @@ mod platform {
         match wrapped {
             Ok(ptr) => ptr,
             Err(_) => {
-                disable_after_panic();
+                disable_after_panic("wglGetProcAddress");
                 result
             }
         }
@@ -791,7 +817,7 @@ mod platform {
             handle_present_swap(hdc, result, "wglSwapBuffers");
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic("wglSwapBuffers");
         }
 
         result
@@ -821,7 +847,7 @@ mod platform {
                 handle_present_swap(hdc, result, "wglSwapLayerBuffers");
             }));
             if res.is_err() {
-                disable_after_panic();
+                disable_after_panic("wglSwapLayerBuffers");
             }
         }
 
@@ -851,7 +877,7 @@ mod platform {
             }
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic("wglSwapMultipleBuffers");
         }
 
         result
@@ -885,7 +911,7 @@ mod platform {
                     }
                 }));
                 if res.is_err() {
-                    disable_after_panic();
+                    disable_after_panic("wglDeleteContext");
                 }
             },
             || {
@@ -895,7 +921,7 @@ mod platform {
             },
             || {
                 if catch_unwind(AssertUnwindSafe(gl_dispatch::refresh_current_context)).is_err() {
-                    disable_after_panic();
+                    disable_after_panic("wglDeleteContext");
                 }
             },
         );
@@ -935,7 +961,7 @@ mod platform {
             );
         }));
         if res.is_err() {
-            disable_after_panic();
+            disable_after_panic("wglDeleteContext");
         }
         drop(real_error);
 
@@ -1288,6 +1314,38 @@ mod tests {
         }
         assert!(panicked.load(Ordering::Acquire));
         assert_eq!(mask.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn hook_panic_report_names_the_hook_only() {
+        let mut line = String::new();
+        report_hook_panic("wglSwapBuffers", |text| line = text.to_owned());
+        assert_eq!(
+            line,
+            "internal panic in wglSwapBuffers; frame tracing is off until restart"
+        );
+    }
+
+    #[test]
+    fn shared_trace_helpers_name_the_hook_that_called_them() {
+        fn helper<F: FnOnce()>(_f: F) -> &'static str {
+            hook_name_of::<F>()
+        }
+        #[allow(non_snake_case)]
+        fn rtz_hook_glClear() -> &'static str {
+            helper(|| {})
+        }
+        fn wrap_bind_framebuffer() -> &'static str {
+            helper(|| {})
+        }
+        assert_eq!(rtz_hook_glClear(), "glClear");
+        assert_eq!(wrap_bind_framebuffer(), "bind_framebuffer");
+    }
+
+    #[test]
+    fn a_panicking_logger_never_escapes_the_panic_report() {
+        // Called from `extern "system"` hooks, where an unwind aborts Zwift.
+        report_hook_panic("wglSwapBuffers", |_| panic!("synthetic logger panic"));
     }
 
     #[test]
