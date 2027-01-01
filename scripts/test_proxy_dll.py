@@ -18,14 +18,20 @@ import sys
 import tempfile
 import textwrap
 
+from output_wait import read_text
+
 
 ASSERTIONS_REQUIRED = "Proxy DLL integration tests require Python assertions. Remove -O and unset PYTHONOPTIMIZE."
+SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
 
 
 def run_child(script: str, args: list[str], cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
     # Guard before the child opens any DLLs. Some assertions also invoke WGL
     # or Win32 operations, which Python would skip in optimized mode.
-    checked_script = f"if not __debug__:\n    raise SystemExit({ASSERTIONS_REQUIRED!r})\n" + script
+    checked_script = (
+        f"if not __debug__:\n    raise SystemExit({ASSERTIONS_REQUIRED!r})\n"
+        f"import sys\nsys.path.insert(0, {SCRIPTS_DIR!r})\n" + script
+    )
     return subprocess.run(
         [sys.executable, "-c", checked_script, *args],
         cwd=str(cwd) if cwd else None,
@@ -36,10 +42,28 @@ def run_child(script: str, args: list[str], cwd: pathlib.Path | None = None) -> 
     )
 
 
-def wait_and_read_log(log_path: pathlib.Path) -> str | None:
-    if not log_path.exists():
-        return None
-    return log_path.read_text(encoding="utf-8", errors="replace")
+def expect_output(path: pathlib.Path, *expected: str) -> list[str]:
+    """Child arguments: stay alive until `path` holds every `expected` text."""
+    return [str(path), json.dumps(expected)]
+
+
+# Ends every child whose log or trace is read afterwards. Without the arguments
+# of expect_output(), it only leaves time for unwanted output to appear.
+WAIT_FOR_OUTPUT = textwrap.dedent(
+    """
+    import json
+    import sys
+    import time
+
+    from output_wait import SETTLE_SECONDS, wait_for_text
+
+    if len(sys.argv) > 2:
+        problem = wait_for_text(sys.argv[2], json.loads(sys.argv[3]))
+        if problem:
+            raise SystemExit(problem)
+    time.sleep(SETTLE_SECONDS)
+    """
+)
 
 
 LAST_ERROR_SCRIPT = textwrap.dedent(
@@ -47,7 +71,6 @@ LAST_ERROR_SCRIPT = textwrap.dedent(
     import ctypes as c
     import json
     import sys
-    import time
 
     dll = c.WinDLL(sys.argv[1], use_last_error=True)
     swap = dll.wglSwapBuffers
@@ -67,10 +90,8 @@ LAST_ERROR_SCRIPT = textwrap.dedent(
         r = make_cur(None, None)
         out["make_current"].append([r, c.get_last_error()])
 
-    time.sleep(0.25)
-    print(json.dumps(out))
     """
-)
+) + WAIT_FOR_OUTPUT + "print(json.dumps(out))\n"
 
 FREE_LIBRARY_SCRIPT = textwrap.dedent(
     """
@@ -103,7 +124,6 @@ WGL_FORWARDING_SCRIPT = textwrap.dedent(
     import ctypes as c
     from ctypes import wintypes as w
     import sys
-    import time
 
     class PIXELFORMATDESCRIPTOR(c.Structure):
         _fields_ = [
@@ -289,17 +309,14 @@ WGL_FORWARDING_SCRIPT = textwrap.dedent(
     assert gl.wglDeleteContext(hglrc) != 0, "wglDeleteContext failed"
     user32.ReleaseDC(hwnd, hdc)
     user32.DestroyWindow(hwnd)
-    time.sleep(0.25)
-    print("OK")
     """
-)
+) + WAIT_FOR_OUTPUT + 'print("OK")\n'
 
 TRACE_FRAME_SCRIPT = textwrap.dedent(
     """
     import ctypes as c
     from ctypes import wintypes as w
     import sys
-    import time
 
     class PIXELFORMATDESCRIPTOR(c.Structure):
         _fields_ = [
@@ -427,10 +444,8 @@ TRACE_FRAME_SCRIPT = textwrap.dedent(
     assert gl.wglDeleteContext(hglrc) != 0
     user32.ReleaseDC(hwnd, hdc)
     user32.DestroyWindow(hwnd)
-    time.sleep(0.4)
-    print("OK")
     """
-)
+) + WAIT_FOR_OUTPUT + 'print("OK")\n'
 
 
 def make_case_dir(root: pathlib.Path, name: str, proxy_dll: pathlib.Path, cfg_bytes: bytes | None) -> pathlib.Path:
@@ -484,26 +499,31 @@ def main(argv: list[str]) -> int:
         misspelled_cfg = b"enabeld = false\n"
         utf16_cfg = b"\xff\xfe" + "enabled = false\n".encode("utf-16-le")
 
-        matrix: list[tuple[str, bytes | None]] = [
-            ("disabled", b"enabled = false\n"),
-            ("enabled", b"enabled = true\n"),
-            ("missing", None),
-            ("invalid", invalid_cfg),
-            ("misspelled", misspelled_cfg),
-            ("utf16", utf16_cfg),
+        # The last item is what the child waits for in rtzwift.log. The reason for
+        # a fail-closed start is a second line, where a secret could leak.
+        disabled_line = "disabled by configuration"
+        matrix: list[tuple[str, bytes | None, list[str]]] = [
+            ("disabled", b"enabled = false\n", []),
+            ("enabled", b"enabled = true\n", ["initialized (enabled=true"]),
+            ("missing", None, [disabled_line, "config.toml not found"]),
+            ("invalid", invalid_cfg, [disabled_line, "config.toml: "]),
+            ("misspelled", misspelled_cfg, [disabled_line, "config.toml: "]),
+            ("utf16", utf16_cfg, [disabled_line, "could not be read as UTF-8"]),
         ]
 
-        for name, cfg_bytes in matrix:
+        for name, cfg_bytes, expected in matrix:
             case_dir = make_case_dir(root, name, proxy_dll, cfg_bytes)
-            proc = run_child(LAST_ERROR_SCRIPT, [str(case_dir / "opengl32.dll")], cwd=case_dir)
-            assert proc.returncode == 0, f"case {name} crashed: {proc.stderr}"
+            log_path = case_dir / "rtzwift.log"
+            wait_args = expect_output(log_path, *expected) if expected else []
+            proc = run_child(LAST_ERROR_SCRIPT, [str(case_dir / "opengl32.dll"), *wait_args], cwd=case_dir)
+            assert proc.returncode == 0, f"case {name} failed (rc={proc.returncode}): {proc.stderr}"
             result = json.loads(proc.stdout.strip())
             assert result == control, (
                 f"case {name}: GetLastError mismatch vs system control: "
                 f"got {result}, expected {control}"
             )
 
-            log_text = wait_and_read_log(case_dir / "rtzwift.log")
+            log_text = read_text(log_path)
             if name == "disabled":
                 assert log_text is None, f"clean disabled must not create a log: {log_text!r}"
             elif name == "enabled":
@@ -549,11 +569,20 @@ def main(argv: list[str]) -> int:
 
         # 4. Multi-argument forwarding and real WGL context lifecycle
         wgl_dir = make_case_dir(root, "wgl", proxy_dll, b"enabled = true\nswap_log_interval = 1\n")
-        wgl_proc = run_child(WGL_FORWARDING_SCRIPT, [str(wgl_dir / "opengl32.dll")], cwd=wgl_dir)
+        wgl_log_path = wgl_dir / "rtzwift.log"
+        wgl_wait = expect_output(
+            wgl_log_path,
+            "GL context (made current)",
+            "GL context (presenting)",
+            "wglSwapBuffers frame=1 result=1",
+            "wglSwapLayerBuffers frame=2 result=1",
+            "wglSwapMultipleBuffers called; multi-buffer presentation is unsupported",
+        )
+        wgl_proc = run_child(WGL_FORWARDING_SCRIPT, [str(wgl_dir / "opengl32.dll"), *wgl_wait], cwd=wgl_dir)
         assert wgl_proc.returncode == 0, (
             f"WGL forwarding test failed (rc={wgl_proc.returncode}): {wgl_proc.stderr}"
         )
-        wgl_log = wait_and_read_log(wgl_dir / "rtzwift.log")
+        wgl_log = read_text(wgl_log_path)
         assert wgl_log is not None, "WGL case must produce rtzwift.log"
         check_sha("wgl", wgl_log)
         assert "GL context (made current)" in wgl_log, wgl_log
@@ -566,12 +595,14 @@ def main(argv: list[str]) -> int:
 
         # 5. Deterministic one-shot frame trace (trace_on_frame = 2 captures swap 1 -> swap 2)
         trace_dir = make_case_dir(root, "trace_f2", proxy_dll, b"enabled = true\ntrace_on_frame = 2\n")
-        trace_proc = run_child(TRACE_FRAME_SCRIPT, [str(trace_dir / "opengl32.dll")], cwd=trace_dir)
+        trace_path = trace_dir / "rtzwift-frame-trace-f2.txt"
+        # [coverage] is the last section of a trace.
+        trace_wait = expect_output(trace_path, "[coverage]", "unwrapped_wgl_proc_count=")
+        trace_proc = run_child(TRACE_FRAME_SCRIPT, [str(trace_dir / "opengl32.dll"), *trace_wait], cwd=trace_dir)
         assert trace_proc.returncode == 0, (
             f"trace_on_frame=2 test failed (rc={trace_proc.returncode}): {trace_proc.stderr}"
         )
-        trace_path = trace_dir / "rtzwift-frame-trace-f2.txt"
-        trace_text = wait_and_read_log(trace_path)
+        trace_text = read_text(trace_path)
         assert trace_text is not None, "trace_on_frame=2 must produce rtzwift-frame-trace-f2.txt"
         assert "# rtZwift frame trace" in trace_text, trace_text
         check_sha("trace_f2", trace_text)
