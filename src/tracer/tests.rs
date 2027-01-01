@@ -1530,8 +1530,13 @@ fn presented_image_is_sampled_after_the_last_window_write() {
         t.on_draw(DRAW, b);
     };
 
+    let clear_offscreen: Write = |t, b| {
+        bind(t, b, 9);
+        t.on_clear(GL_COLOR_BUFFER_BIT, b);
+    };
+
     // (name, writes after the first window sample, final window sample expected)
-    let cases: [(&str, &[Write], bool); 9] = [
+    let cases: [(&str, &[Write], bool); 10] = [
         ("nothing", &[], false),
         ("draw", &[draw], true),
         ("clear", &[clear], true),
@@ -1539,6 +1544,7 @@ fn presented_image_is_sampled_after_the_last_window_write() {
         ("depth clear", &[clear_depth], false),
         ("clear buffer", &[clear_buffer], true),
         ("depth clear buffer", &[clear_buffer_depth], false),
+        ("offscreen clear", &[clear_offscreen], false),
         ("delete then clear", &[delete_bound_then_clear], true),
         ("delete then draw", &[delete_bound_then_draw], true),
     ];
