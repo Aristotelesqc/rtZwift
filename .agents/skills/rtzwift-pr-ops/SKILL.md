@@ -15,7 +15,7 @@ The pull request rules live in [AGENTS.md](../../../AGENTS.md#pull-requests-and-
 
 ## PowerShell quoting
 
-- Quote a bare `--` separator that must reach the underlying command as `'--'` (for example `cargo fmt --all '--' --check` or `cargo clippy --all-targets '--' -D warnings` if PowerShell consumes bare `--`).
+- Quote a bare `--` separator that must reach the underlying command as `'--'` (for example `cargo fmt --all '--' --check` or `cargo clippy --workspace --all-targets '--' -D warnings` if PowerShell consumes bare `--`).
 - Avoid `python -c "..."` with embedded double quotes: PowerShell's native argument passing can strip or split them. Put code in a script file or pipe a here-string to `python -`.
 - Prefer directory flags (`git -C <path>`, `cargo --manifest-path <path>`) over `Set-Location ...; ...` chains so agent command allowlists match cleanly.
 
