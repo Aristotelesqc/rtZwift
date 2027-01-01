@@ -5,6 +5,7 @@
 - **Related issues:** #1, #3, #4
 - **Amended by:** [ADR 0003](0003-gl-state-guard-and-pre-hud-proof.md), §6 only
 - **Amended by:** [ADR 0004](0004-config-control-logging-and-measurement-contracts.md#amendments-to-accepted-adrs) (§4, trace trigger and file names; §6, scope of ADR 0004)
+- **Amended by:** [ADR 0005](0005-tracer-window-replacement.md), §4, tracer scope only
 
 ## Context
 
