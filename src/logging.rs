@@ -1,11 +1,11 @@
 //! Lightweight, non-blocking file logging with PII and user-path scrubbing.
 
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -13,6 +13,10 @@ use std::time::Instant;
 use crate::config::{global_config, LogLevel};
 
 const LOG_CHANNEL_CAPACITY: usize = 256;
+/// Logs of earlier launches kept beside the active one, as `rtzwift.1.log`
+/// (newest) to `rtzwift.4.log`. With the active log, this is the default of
+/// five files set by ADR 0004 §7.
+const KEPT_PREVIOUS_LOGS: u32 = 4;
 const USER_PATH_PLACEHOLDER: &str = "<USER_PATH>";
 const REDACTED_PLACEHOLDER: &str = "<REDACTED>";
 
@@ -49,6 +53,18 @@ fn is_path_delimiter(b: u8) -> bool {
         b,
         b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
     )
+}
+
+/// Length of the user-folder name at the start of `rest`, the text that follows
+/// `<drive>:\Users\`. Also used after the current profile path, where a longer
+/// name is another account (`Jane` and `Jane Doe`).
+///
+/// Folder names may hold spaces, so a space does not end one. When no separator
+/// follows, nothing tells the name from the text after it, and the name is
+/// taken to run up to a character that Windows forbids in account names.
+fn user_folder_len(rest: &str) -> usize {
+    rest.find(|c: char| c.is_control() || r#"\/"[]:;|=,+*?<>"#.contains(c))
+        .unwrap_or(rest.len())
 }
 
 /// Replaces Windows `<drive>:\Users\...` (including `/` and `\\` forms) with `<USER_PATH>`.
@@ -91,7 +107,8 @@ fn scrub_windows_user_paths(input: &str) -> String {
                     };
 
                     if let Some(second_sep) = second_sep_len {
-                        let mut end = next_pos + second_sep;
+                        let name_start = next_pos + second_sep;
+                        let mut end = name_start + user_folder_len(&input[name_start..]);
                         while end < bytes.len() && !is_path_delimiter(bytes[end]) {
                             end += 1;
                         }
@@ -113,19 +130,23 @@ fn scrub_windows_user_paths(input: &str) -> String {
 
 /// Performs case-insensitive replacement with UTF-8 boundary guards and
 /// optional whole-word matching (adjacent chars must not be alphanumeric).
+/// `extra_len` returns how many bytes of the text after a match go with it.
 fn replace_case_insensitive(
     input: &str,
     needle: &str,
     replacement: &str,
     whole_word: bool,
+    extra_len: impl Fn(&str) -> usize,
 ) -> String {
     if needle.is_empty() {
         return input.to_owned();
     }
-    let lower_input = input.to_lowercase();
-    let lower_needle = needle.to_lowercase();
+    let mut lower_input = input.to_lowercase();
+    let mut lower_needle = needle.to_lowercase();
     if lower_input.len() != input.len() {
-        return input.replace(needle, replacement);
+        // Offsets would not match `input`. ASCII folding never changes them.
+        lower_input = input.to_ascii_lowercase();
+        lower_needle = needle.to_ascii_lowercase();
     }
 
     let mut out = String::with_capacity(input.len());
@@ -146,7 +167,7 @@ fn replace_case_insensitive(
                 || after.chars().next().is_some_and(char::is_alphanumeric));
         out.push_str(&input[start..abs]);
         out.push_str(if skip { matched } else { replacement });
-        start = end;
+        start = if skip { end } else { end + extra_len(after) };
     }
     out.push_str(&input[start..]);
     out
@@ -167,7 +188,8 @@ pub fn scrub_pii(input: &str, ctx: &ScrubContext) -> String {
     profile_variants.sort_by_key(|s| std::cmp::Reverse(s.len()));
     profile_variants.dedup();
     for variant in &profile_variants {
-        out = replace_case_insensitive(&out, variant, USER_PATH_PLACEHOLDER, false);
+        out =
+            replace_case_insensitive(&out, variant, USER_PATH_PLACEHOLDER, false, user_folder_len);
     }
 
     // 2. Scrub any remaining generic `<drive>:\Users\...` paths.
@@ -187,7 +209,7 @@ pub fn scrub_pii(input: &str, ctx: &ScrubContext) -> String {
     }
     tokens.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for token in tokens {
-        out = replace_case_insensitive(&out, token, REDACTED_PLACEHOLDER, true);
+        out = replace_case_insensitive(&out, token, REDACTED_PLACEHOLDER, true, |_| 0);
     }
 
     out
@@ -212,7 +234,76 @@ pub fn log_candidates(dll_dir: Option<PathBuf>) -> Vec<(PathBuf, bool)> {
     candidates
 }
 
-fn open_first_writable(candidates: Vec<(PathBuf, bool)>) -> Option<File> {
+/// An opened log, and whether the previous one could not be moved aside.
+struct OpenedLog {
+    file: File,
+    rename_failed: bool,
+}
+
+/// Opens for appending, so a log that stays in place is never erased. On
+/// Windows, a log that another process is writing cannot be opened.
+fn append_to(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
+/// Moves `path` to `<stem>.1.log`, after shifting the older logs by one. Only
+/// drops the oldest when every slot is taken.
+fn rotate_previous_logs(path: &Path) -> std::io::Result<()> {
+    let slot = |n: u32| path.with_extension(format!("{n}.log"));
+    let free = (1..KEPT_PREVIOUS_LOGS)
+        .find(|&n| !slot(n).exists())
+        .unwrap_or(KEPT_PREVIOUS_LOGS);
+    for n in (1..free).rev() {
+        fs::rename(slot(n), slot(n + 1))?;
+    }
+    fs::rename(path, slot(1))
+}
+
+/// Opens `path` without losing what an earlier launch wrote there.
+fn open_log(path: &Path) -> Option<OpenedLog> {
+    open_log_with(path, || {})
+}
+
+/// [`open_log`], with a step that tests run just before the rename.
+///
+/// On Windows, `previous` stays open until the new log exists. No other launch
+/// can open the old log for writing meanwhile, so a log in use is never moved.
+/// A launch that creates the new log first owns it, and this one then fails
+/// here and moves on to the next location.
+fn open_log_with(path: &Path, before_rename: impl FnOnce()) -> Option<OpenedLog> {
+    let previous = match append_to(path, false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return append_to(path, true).ok().map(|file| OpenedLog {
+                file,
+                rename_failed: false,
+            });
+        }
+        Err(_) => return None,
+    };
+    before_rename();
+    let is_empty = previous.metadata().is_ok_and(|m| m.len() == 0);
+    let rename_failed = !is_empty && rotate_previous_logs(path).is_err();
+    let file = if is_empty || rename_failed {
+        previous
+    } else {
+        append_to(path, true).ok()?
+    };
+    Some(OpenedLog {
+        file,
+        rename_failed,
+    })
+}
+
+fn open_first_writable(candidates: Vec<(PathBuf, bool)>) -> Option<OpenedLog> {
     for (path, create_parent) in candidates {
         if create_parent {
             if let Some(parent) = path.parent() {
@@ -221,11 +312,40 @@ fn open_first_writable(candidates: Vec<(PathBuf, bool)>) -> Option<File> {
                 }
             }
         }
-        if let Ok(file) = File::create(&path) {
-            return Some(file);
+        if let Some(log) = open_log(&path) {
+            return Some(log);
         }
     }
     None
+}
+
+fn format_line(start: Instant, level_tag: &str, text: &str) -> String {
+    format!("[{}ms] [{level_tag}] {text}\n", start.elapsed().as_millis())
+}
+
+/// Writes queued lines until the channel closes, flushing after each batch.
+/// A batch ends when the queue is empty, which is when lost lines are reported.
+fn write_lines(
+    rx: &Receiver<String>,
+    writer: &mut impl Write,
+    dropped: &AtomicU64,
+    start: Instant,
+) {
+    let mut reported = 0;
+    while let Ok(first) = rx.recv() {
+        let _ = writer.write_all(first.as_bytes());
+        while let Ok(next) = rx.try_recv() {
+            let _ = writer.write_all(next.as_bytes());
+        }
+        let total = dropped.load(Ordering::Relaxed);
+        if total > reported {
+            let lost = total - reported;
+            let text = format!("{lost} log lines lost (queue full), {total} in total");
+            let _ = writer.write_all(format_line(start, "WARN", &text).as_bytes());
+            reported = total;
+        }
+        let _ = writer.flush();
+    }
 }
 
 /// Non-blocking bounded-channel logger backed by a dedicated writer thread.
@@ -233,7 +353,7 @@ pub struct Logger {
     tx: Option<SyncSender<String>>,
     level: LogLevel,
     start: Instant,
-    dropped: AtomicU64,
+    dropped: Arc<AtomicU64>,
     sink_alive: Arc<AtomicBool>,
     scrub: ScrubContext,
     worker: Option<JoinHandle<()>>,
@@ -252,23 +372,23 @@ impl Logger {
         let (tx, rx) = mpsc::sync_channel::<String>(LOG_CHANNEL_CAPACITY);
         let sink_alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&sink_alive);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker_dropped = Arc::clone(&dropped);
+        let start = Instant::now();
 
         let worker = thread::Builder::new()
             .name("rtzwift-log".to_owned())
             .spawn(move || {
-                let Some(file) = open_first_writable(candidates) else {
+                let Some(log) = open_first_writable(candidates) else {
                     worker_alive.store(false, Ordering::Release);
                     return;
                 };
-                let mut writer = BufWriter::new(file);
-                while let Ok(first) = rx.recv() {
-                    let _ = writer.write_all(first.as_bytes());
-                    while let Ok(next) = rx.try_recv() {
-                        let _ = writer.write_all(next.as_bytes());
-                    }
-                    let _ = writer.flush();
+                let mut writer = BufWriter::new(log.file);
+                if log.rename_failed {
+                    let text = "the previous log could not be renamed; appending to it";
+                    let _ = writer.write_all(format_line(start, "WARN", text).as_bytes());
                 }
-                let _ = writer.flush();
+                write_lines(&rx, &mut writer, &worker_dropped, start);
             })
             .ok();
 
@@ -279,8 +399,8 @@ impl Logger {
         Self {
             tx: worker.as_ref().map(|_| tx),
             level,
-            start: Instant::now(),
-            dropped: AtomicU64::new(0),
+            start,
+            dropped,
             sink_alive,
             scrub,
             worker,
@@ -311,7 +431,6 @@ impl Logger {
             return;
         };
 
-        let elapsed_ms = self.start.elapsed().as_millis();
         let scrubbed = scrub_pii(message, &self.scrub);
         let level_tag = match level {
             LogLevel::Off => return,
@@ -320,7 +439,7 @@ impl Logger {
             LogLevel::Info => "INFO",
             LogLevel::Debug => "DEBUG",
         };
-        let line = format!("[{elapsed_ms}ms] [{level_tag}] {scrubbed}\n");
+        let line = format_line(self.start, level_tag, &scrubbed);
 
         match tx.try_send(line) {
             Ok(()) => {}
@@ -525,7 +644,7 @@ mod tests {
         logger.log(LogLevel::Debug, "debug should be filtered out");
         logger.log(
             LogLevel::Info,
-            r"hello from C:\Users\AliceRider on DESKTOP-TESTBOX",
+            r"hello from DESKTOP-TESTBOX at C:\Users\AliceRider",
         );
         logger.shutdown();
 
@@ -594,7 +713,7 @@ mod tests {
             tx: Some(tx),
             level: LogLevel::Info,
             start: Instant::now(),
-            dropped: AtomicU64::new(0),
+            dropped: Arc::new(AtomicU64::new(0)),
             sink_alive: Arc::new(AtomicBool::new(true)),
             scrub: ScrubContext::default(),
             worker: None,
@@ -604,5 +723,225 @@ mod tests {
             logger.log(LogLevel::Info, &format!("msg {i}"));
         }
         assert_eq!(logger.dropped_count(), 8);
+    }
+
+    #[test]
+    fn scrubs_spaced_user_folders_of_other_accounts() {
+        for (input, expected) in [
+            (
+                r"open C:\Users\Jane Doe\x.txt failed",
+                "open <USER_PATH> failed",
+            ),
+            (
+                "open D:/users/Jane Doe/x.txt failed",
+                "open <USER_PATH> failed",
+            ),
+            (
+                r"open C:\\Users\\Jane Doe\\x.txt failed",
+                "open <USER_PATH> failed",
+            ),
+            (r#""C:\Users\Jane O'Neil (old)\x.txt""#, r#""<USER_PATH>""#),
+            // Nothing marks the end of the name, so the rest of the line goes.
+            (r"home is C:\Users\Jane Doe", "home is <USER_PATH>"),
+            ("a C:\\Users\\Jane Doe\nb", "a <USER_PATH>\nb"),
+            (r"C:\Users\Jane Doe, D:\x.txt", r"<USER_PATH>, D:\x.txt"),
+        ] {
+            assert_eq!(scrub_pii(input, &synthetic_ctx()), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn scrubs_other_accounts_whose_folder_starts_like_the_current_one() {
+        let ctx = ScrubContext {
+            user_profile: Some(r"C:\Users\Jane".to_owned()),
+            ..ScrubContext::default()
+        };
+        for (input, expected) in [
+            (r"C:\Users\Jane\x.txt", r"<USER_PATH>\x.txt"),
+            (r"C:\Users\Jane Doe\x.txt", r"<USER_PATH>\x.txt"),
+            (r"C:\Users\Janet\x.txt", r"<USER_PATH>\x.txt"),
+            (r"C:\Users\Janet", "<USER_PATH>"),
+            // End of the path, with no separator after the longer name.
+            (r"C:\Users\Jane Doe", "<USER_PATH>"),
+            (r"C:\Users\Jane-Old", "<USER_PATH>"),
+            (r#""C:\Users\Jane Doe", next"#, r#""<USER_PATH>", next"#),
+            ("c:/users/JANE Doe; next", "<USER_PATH>; next"),
+            (r"C:\\Users\\jane doe", "<USER_PATH>"),
+            // Lowercasing U+0130 changes the length of the line.
+            ("\u{130} c:/users/jane Doe", "\u{130} <USER_PATH>"),
+            // Ambiguous with a longer name, so the rest of the line goes too.
+            (r"from C:\Users\Jane on host", "from <USER_PATH>"),
+        ] {
+            assert_eq!(scrub_pii(input, &ctx), expected, "{input}");
+        }
+    }
+
+    fn launch(path: &std::path::Path, message: &str) {
+        let logger = Logger::new_for_path(path.to_owned(), LogLevel::Info, ScrubContext::default());
+        logger.log(LogLevel::Info, message);
+        logger.shutdown();
+    }
+
+    fn read_or_empty(path: PathBuf) -> String {
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn each_launch_keeps_the_logs_of_the_previous_four() {
+        let dir = temp_path("retention");
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("rtzwift.log");
+        for run in 1..=6 {
+            launch(&path, &format!("run {run}"));
+        }
+
+        let active = read_or_empty(path);
+        let kept: Vec<String> = (1..=5)
+            .map(|n| read_or_empty(dir.join(format!("rtzwift.{n}.log"))))
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(active.contains("run 6") && !active.contains("run 5"));
+        for (text, run) in kept.iter().zip(["run 5", "run 4", "run 3", "run 2"]) {
+            assert!(text.contains(run), "expected {run}, got {text:?}");
+        }
+        assert_eq!(kept[4], "", "only four previous logs are kept");
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_renamed_is_appended_to() {
+        let dir = temp_path("rename-blocked");
+        let path = dir.join("rtzwift.log");
+        // Non-empty directories in every slot make each rename fail.
+        for n in 1..=4 {
+            fs::create_dir_all(dir.join(format!("rtzwift.{n}.log")).join("x")).expect("block");
+        }
+        fs::write(&path, "crash evidence\n").expect("seed log");
+        launch(&path, "next run");
+
+        let active = read_or_empty(path);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(active.starts_with("crash evidence\n"), "{active}");
+        assert!(active.contains("could not be renamed"), "{active}");
+        assert!(active.contains("next run"), "{active}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_in_use_by_another_process_is_left_alone() {
+        let dir = temp_path("in-use");
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("rtzwift.log");
+        let other = dir.join("other.log");
+
+        let first = open_log(&path).expect("first writer");
+        (&first.file).write_all(b"first\n").expect("write");
+        let second = Logger::new_for_candidates(
+            vec![(path.clone(), false), (other.clone(), false)],
+            LogLevel::Info,
+            ScrubContext::default(),
+        );
+        second.log(LogLevel::Info, "second");
+        second.shutdown();
+        (&first.file).write_all(b"still first\n").expect("write");
+        drop(first);
+
+        let active = read_or_empty(path);
+        let fallback = read_or_empty(other);
+        let rotated = dir.join("rtzwift.1.log").exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(active, "first\nstill first\n");
+        assert!(fallback.contains("second"));
+        assert!(!rotated);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_being_moved_aside_cannot_be_taken_by_another_launch() {
+        let dir = temp_path("rotation-race");
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("rtzwift.log");
+        fs::write(&path, "crash evidence\n").expect("seed log");
+
+        let mut second = None;
+        let first = open_log_with(&path, || second = open_log(&path));
+        let second_opened = second.is_some();
+        let kept = read_or_empty(dir.join("rtzwift.1.log"));
+        let first_opened = first.is_some();
+        drop((first, second));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!second_opened, "two launches own the same log");
+        assert!(first_opened);
+        assert_eq!(kept, "crash evidence\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn simultaneous_launches_leave_one_owner_and_rotate_once() {
+        const LAUNCHES: usize = 8;
+        for round in 0..20 {
+            let dir = temp_path(&format!("simultaneous-{round}"));
+            fs::create_dir_all(&dir).expect("create dir");
+            let path = dir.join("rtzwift.log");
+            fs::write(&path, "crash evidence\n").expect("seed log");
+
+            let barrier = std::sync::Barrier::new(LAUNCHES);
+            let owners: Vec<OpenedLog> = thread::scope(|scope| {
+                let launches: Vec<_> = (0..LAUNCHES)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            open_log(&path)
+                        })
+                    })
+                    .collect();
+                launches
+                    .into_iter()
+                    .filter_map(|launch| launch.join().expect("launch"))
+                    .collect()
+            });
+            let count = owners.len();
+            for owner in &owners {
+                (&owner.file).write_all(b"owner\n").expect("write");
+            }
+            drop(owners);
+            let active = read_or_empty(path);
+            let kept = read_or_empty(dir.join("rtzwift.1.log"));
+            let rotated_twice = dir.join("rtzwift.2.log").exists();
+            let _ = fs::remove_dir_all(&dir);
+
+            assert_eq!(count, 1, "round {round}");
+            assert_eq!(active, "owner\n", "round {round}");
+            assert_eq!(kept, "crash evidence\n", "round {round}");
+            assert!(!rotated_twice, "round {round}");
+        }
+    }
+
+    #[test]
+    fn lost_lines_are_reported_once_the_queue_recovers() {
+        let (tx, rx) = mpsc::sync_channel::<String>(2);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let logger = Logger {
+            tx: Some(tx),
+            level: LogLevel::Info,
+            start: Instant::now(),
+            dropped: Arc::clone(&dropped),
+            sink_alive: Arc::new(AtomicBool::new(true)),
+            scrub: ScrubContext::default(),
+            worker: None,
+        };
+        for i in 0..10 {
+            logger.log(LogLevel::Info, &format!("msg {i}"));
+        }
+        let start = logger.start;
+        logger.shutdown();
+
+        let mut out = Vec::new();
+        write_lines(&rx, &mut out, &dropped, start);
+        let text = String::from_utf8(out).expect("utf-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[2].ends_with("[WARN] 8 log lines lost (queue full), 8 in total"));
     }
 }

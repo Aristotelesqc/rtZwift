@@ -578,7 +578,7 @@ mod platform {
         match catch_unwind(AssertUnwindSafe(|| resolve_modern_slot_cold(id))) {
             Ok(opt) => opt,
             Err(_) => {
-                hooks::disable_after_panic();
+                hooks::disable_after_panic("resolve_modern_slot");
                 None
             }
         }
@@ -603,7 +603,7 @@ mod platform {
             }
         }));
         if res.is_err() {
-            hooks::disable_after_panic();
+            hooks::disable_after_panic("set_current_conditional_render");
         }
     }
 
@@ -666,7 +666,7 @@ mod platform {
         }
         let _err = LastErrorGuard::capture();
         if catch_unwind(AssertUnwindSafe(f)).is_err() {
-            hooks::disable_after_panic();
+            hooks::disable_after_panic(hooks::hook_name_of::<F>());
         }
     }
 
@@ -1523,7 +1523,7 @@ mod platform {
         let res = f(draw, read, hglrc);
         let _real_err = LastErrorGuard::capture();
         if catch_unwind(AssertUnwindSafe(refresh_current_context)).is_err() {
-            hooks::disable_after_panic();
+            hooks::disable_after_panic("wglMakeContextCurrentARB");
         }
         res
     }

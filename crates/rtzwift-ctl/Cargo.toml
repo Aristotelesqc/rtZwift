@@ -1,0 +1,13 @@
+[package]
+name = "rtzwift-ctl"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Command-line companion of rtZwift. It stays outside the Zwift directory"
+publish = false
+
+[dependencies]
+# No "color": the output is the same in a terminal, a file and an agent.
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "string"] }
+rtzwift-schema = { path = "../rtzwift-schema" }
+serde_json = "1"
