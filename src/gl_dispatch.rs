@@ -1626,6 +1626,16 @@ pub use platform::{
 mod tests {
     use super::*;
 
+    /// Held by each test that changes the global registry. Its generation is
+    /// shared, so another test would turn a warm hit into a miss.
+    static GLOBAL_REGISTRY: Mutex<()> = Mutex::new(());
+
+    fn lock_global_registry() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_REGISTRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn sentinel_filter_rejects_windows_error_values() {
         for sentinel in [0usize, 1, 2, 3, usize::MAX] {
@@ -1708,6 +1718,7 @@ mod tests {
 
     #[test]
     fn tls_cache_reuses_arc_and_refreshes_on_generation_change() {
+        let _registry = lock_global_registry();
         let hglrc_a = 0x51_0001;
         let hglrc_b = 0x51_0002;
         set_tls_current_hglrc(hglrc_a);
@@ -1766,6 +1777,7 @@ mod tests {
 
     #[test]
     fn tls_helpers_do_not_panic_during_thread_teardown() {
+        let _registry = lock_global_registry();
         const TEARDOWN_HGLRC: usize = 0x51_00FF;
         let ran = Arc::new(AtomicBool::new(false));
         let ran_thread = Arc::clone(&ran);
