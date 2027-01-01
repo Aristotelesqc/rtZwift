@@ -98,7 +98,8 @@ pub struct Config {
     /// frame `N` through swap `N`).
     pub trace_on_frame: u64,
     /// Pre-parsed Windows virtual-key code cached from `trace_hotkey`.
-    pub trace_hotkey_vk_cached: Option<u16>,
+    /// Only the parser sets it; other crates read [`Config::trace_hotkey_vk`].
+    pub(crate) trace_hotkey_vk_cached: Option<u16>,
 }
 
 // Each default is written here only. `Config::default()` and `SETTINGS` both use
