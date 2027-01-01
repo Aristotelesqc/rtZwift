@@ -15,16 +15,22 @@ pub enum LogLevel {
     Debug,
 }
 
-impl fmt::Display for LogLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
+impl LogLevel {
+    /// The name used in `config.toml`.
+    pub const fn name(self) -> &'static str {
+        match self {
             Self::Off => "off",
             Self::Error => "error",
             Self::Warn => "warn",
             Self::Info => "info",
             Self::Debug => "debug",
-        };
-        f.write_str(s)
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -92,17 +98,27 @@ pub struct Config {
     /// frame `N` through swap `N`).
     pub trace_on_frame: u64,
     /// Pre-parsed Windows virtual-key code cached from `trace_hotkey`.
-    pub trace_hotkey_vk_cached: Option<u16>,
+    /// Only the parser sets it; other crates read [`Config::trace_hotkey_vk`].
+    pub(crate) trace_hotkey_vk_cached: Option<u16>,
 }
+
+// Each default is written here only. `Config::default()` and `SETTINGS` both use
+// these constants.
+const DEFAULT_ENABLED: bool = false;
+const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Info;
+const DEFAULT_SWAP_LOG_INTERVAL: u64 = 600;
+/// Must stay empty: `Config::default()` holds no key code.
+const DEFAULT_TRACE_HOTKEY: &str = "";
+const DEFAULT_TRACE_ON_FRAME: u64 = 0;
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: false,
-            log_level: LogLevel::Info,
-            swap_log_interval: 600,
-            trace_hotkey: String::new(),
-            trace_on_frame: 0,
+            enabled: DEFAULT_ENABLED,
+            log_level: DEFAULT_LOG_LEVEL,
+            swap_log_interval: DEFAULT_SWAP_LOG_INTERVAL,
+            trace_hotkey: DEFAULT_TRACE_HOTKEY.to_owned(),
+            trace_on_frame: DEFAULT_TRACE_ON_FRAME,
             trace_hotkey_vk_cached: None,
         }
     }
@@ -114,6 +130,18 @@ impl Config {
     #[inline]
     pub fn trace_hotkey_vk(&self) -> Option<u16> {
         self.trace_hotkey_vk_cached
+    }
+
+    /// The value in use for `key`, or `None` if it is not a setting.
+    pub fn get(&self, key: &str) -> Option<SettingValue<'_>> {
+        Some(match key {
+            "enabled" => SettingValue::Bool(self.enabled),
+            "log_level" => SettingValue::Text(self.log_level.name()),
+            "swap_log_interval" => SettingValue::Integer(self.swap_log_interval),
+            "trace_hotkey" => SettingValue::Text(&self.trace_hotkey),
+            "trace_on_frame" => SettingValue::Integer(self.trace_on_frame),
+            _ => return None,
+        })
     }
 }
 
@@ -144,12 +172,12 @@ pub enum Kind {
     Hotkey,
 }
 
-/// A default value, in the form it has in `config.toml`.
+/// A value, in the form it has in `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingValue {
+pub enum SettingValue<'a> {
     Bool(bool),
     Integer(u64),
-    Text(&'static str),
+    Text(&'a str),
 }
 
 /// Definition of one `config.toml` setting.
@@ -158,10 +186,18 @@ pub struct Setting {
     pub key: &'static str,
     pub kind: Kind,
     /// Value used when the setting is absent or invalid.
-    pub default: SettingValue,
+    pub default: SettingValue<'static>,
     pub description: &'static str,
     pub apply: ApplyMode,
 }
+
+const LOG_LEVEL_NAMES: &[&str] = &[
+    LogLevel::Off.name(),
+    LogLevel::Error.name(),
+    LogLevel::Warn.name(),
+    LogLevel::Info.name(),
+    LogLevel::Debug.name(),
+];
 
 /// TOML integers are signed 64-bit, so this is the largest value a file can hold.
 const MAX_INTEGER: u64 = i64::MAX as u64;
@@ -171,14 +207,14 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "enabled",
         kind: Kind::Bool,
-        default: SettingValue::Bool(false),
+        default: SettingValue::Bool(DEFAULT_ENABLED),
         description: "Kill-switch. rtZwift's hooks run only when this is exactly true.",
         apply: ApplyMode::LiveOffOnly,
     },
     Setting {
         key: "log_level",
-        kind: Kind::Choice(&["off", "error", "warn", "info", "debug"]),
-        default: SettingValue::Text("info"),
+        kind: Kind::Choice(LOG_LEVEL_NAMES),
+        default: SettingValue::Text(DEFAULT_LOG_LEVEL.name()),
         description: "How much is written to rtzwift.log.",
         apply: ApplyMode::Live,
     },
@@ -188,14 +224,14 @@ pub const SETTINGS: &[Setting] = &[
             min: 0,
             max: MAX_INTEGER,
         },
-        default: SettingValue::Integer(600),
+        default: SettingValue::Integer(DEFAULT_SWAP_LOG_INTERVAL),
         description: "Log a frame tick every N successful frames. 0 logs frame 1 only.",
         apply: ApplyMode::Live,
     },
     Setting {
         key: "trace_hotkey",
         kind: Kind::Hotkey,
-        default: SettingValue::Text(""),
+        default: SettingValue::Text(DEFAULT_TRACE_HOTKEY),
         description: "Key that captures one frame trace: F1-F24, INSERT, HOME, END, PAUSE, \
                       SCROLLLOCK, PRINTSCREEN or NUMPAD0-NUMPAD9. \"\" or \"none\" disables it.",
         apply: ApplyMode::Startup,
@@ -206,8 +242,22 @@ pub const SETTINGS: &[Setting] = &[
             min: 0,
             max: MAX_INTEGER,
         },
-        default: SettingValue::Integer(0),
+        default: SettingValue::Integer(DEFAULT_TRACE_ON_FRAME),
         description: "Capture frame N once, for automated tests. 0 disables it.",
         apply: ApplyMode::Startup,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_configuration_is_the_declared_one() {
+        let config = Config::default();
+        for setting in SETTINGS {
+            assert_eq!(config.get(setting.key), Some(setting.default));
+        }
+        assert_eq!(config.get("no_such_setting"), None);
+    }
+}

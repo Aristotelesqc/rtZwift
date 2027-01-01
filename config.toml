@@ -17,6 +17,8 @@ enabled = true
 # Writes non-blocking, PII-scrubbed diagnostics to rtzwift.log beside the DLL,
 # falling back to %LOCALAPPDATA%\rtZwift\rtzwift.log and then %TEMP%\rtzwift.log
 # when the DLL directory is not writable (for example under Program Files).
+# The logs of the four previous launches stay beside it, from rtzwift.1.log
+# (newest) to rtzwift.4.log.
 log_level = "info"
 
 # Log a wglSwapBuffers frame tick every N successful frames (frame 1 is always
