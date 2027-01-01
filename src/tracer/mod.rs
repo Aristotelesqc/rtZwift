@@ -54,6 +54,9 @@ pub const COLLAPSE_THRESHOLD_NUM: usize = 3;
 pub const COLLAPSE_THRESHOLD_DEN: usize = 4;
 pub const TIMESTAMP_RING_DEPTH: usize = 4;
 pub const MAX_PENDING_TIMESTAMP_AGE: u32 = 64;
+/// Successful presents of other windows in a row, without one from the tracked
+/// window, after which the tracer leaves it (about 5 seconds at 60 Hz).
+pub const MAX_FOREIGN_PRESENTS: u32 = 300;
 pub const MAX_SAMPLES_PER_TRACE: usize = 16;
 pub const MAX_PROGRAMS_PER_TRACE: usize = 16;
 const MAX_UNIFORM_BLOCK_NAME_LEN: usize = 128;
@@ -74,12 +77,20 @@ pub struct PresentScope {
     pub hwnd: usize,
 }
 
+/// Reported once when the tracer leaves a window that stopped presenting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeAdoption {
+    pub abandoned_capture: bool,
+}
+
 /// Core one-shot frame tracer state machine and binary event recorder.
 pub struct FrameTracer {
     state: TracerState,
     scope: Option<PresentScope>,
     scope_mismatch_logged: bool,
     scope_mismatch_warning_pending: bool,
+    foreign_presents: u32,
+    scope_adoption_pending: Option<ScopeAdoption>,
     scoped_frame_count: u64,
     hotkey_was_down: bool,
     trace_on_frame_fired: bool,
@@ -127,6 +138,8 @@ impl FrameTracer {
             scope: None,
             scope_mismatch_logged: false,
             scope_mismatch_warning_pending: false,
+            foreign_presents: 0,
+            scope_adoption_pending: None,
             scoped_frame_count: 0,
             hotkey_was_down: false,
             trace_on_frame_fired: false,
@@ -164,6 +177,10 @@ impl FrameTracer {
 
     pub fn take_scope_mismatch_warning(&mut self) -> bool {
         core::mem::take(&mut self.scope_mismatch_warning_pending)
+    }
+
+    pub fn take_scope_adoption(&mut self) -> Option<ScopeAdoption> {
+        self.scope_adoption_pending.take()
     }
 
     pub fn state(&self) -> TracerState {
@@ -223,14 +240,29 @@ impl FrameTracer {
         if hglrc == 0 || !self.scope.is_some_and(|s| s.hglrc == hglrc) {
             return false;
         }
+        self.abort_capture();
+        self.set_scope(None);
+        true
+    }
+
+    /// Changes the tracked pair and restarts everything counted per pair.
+    fn set_scope(&mut self, scope: Option<PresentScope>) {
+        self.scope = scope;
+        self.scoped_frame_count = 0;
+        self.foreign_presents = 0;
+        self.window_width = 0;
+        self.window_height = 0;
+        self.scope_mismatch_logged = false;
+        self.scope_mismatch_warning_pending = false;
+    }
+
+    /// Drops any in-flight capture without a trace. An aborted `trace_on_frame`
+    /// capture may fire again.
+    fn abort_capture(&mut self) {
         if self.state == TracerState::Capturing && self.capturing_from_trace_on_frame {
             self.trace_on_frame_fired = false;
         }
         self.capturing_from_trace_on_frame = false;
-        self.scope = None;
-        self.scope_mismatch_logged = false;
-        self.scope_mismatch_warning_pending = false;
-        self.scoped_frame_count = 0;
         self.state = TracerState::Idle;
         self.events.clear();
         self.samples.clear();
@@ -244,11 +276,15 @@ impl FrameTracer {
         self.state_dirty = false;
         self.last_draw_key = None;
         self.has_uncollapsed_low_occupancy_draws = false;
-        true
     }
 
     /// Evaluates rising-edge foreground hotkey and `trace_on_frame` trigger on
     /// a presenting `(hglrc, hwnd)` swap using the scope-local frame counter.
+    ///
+    /// Presents of other pairs are ignored, unless [`MAX_FOREIGN_PRESENTS`] of them
+    /// succeed without one from the tracked pair. The host then replaced its
+    /// window without deleting the context: any capture in progress can never
+    /// complete, so it is abandoned and the presenting pair becomes the tracked one.
     ///
     /// Returns `(completed_trace, deferred_timings_resolved_immediately)`.
     #[allow(clippy::too_many_arguments)]
@@ -268,13 +304,17 @@ impl FrameTracer {
         let rising_hotkey = hotkey_down && !self.hotkey_was_down && is_foreground;
         let tracked = *self.scope.get_or_insert(scope);
         if tracked != scope {
+            if successful {
+                self.foreign_presents += 1;
+            }
             if successful && rising_hotkey && self.state == TracerState::Idle {
-                self.scope = Some(scope);
-                self.scoped_frame_count = 0;
-                self.window_width = 0;
-                self.window_height = 0;
-                self.scope_mismatch_logged = false;
-                self.scope_mismatch_warning_pending = false;
+                self.set_scope(Some(scope));
+            } else if self.foreign_presents >= MAX_FOREIGN_PRESENTS {
+                self.scope_adoption_pending = Some(ScopeAdoption {
+                    abandoned_capture: self.state == TracerState::Capturing,
+                });
+                self.abort_capture();
+                self.set_scope(Some(scope));
             } else {
                 if successful && !self.scope_mismatch_logged {
                     self.scope_mismatch_logged = true;
@@ -287,6 +327,7 @@ impl FrameTracer {
             return (None, Vec::new());
         }
 
+        self.foreign_presents = 0;
         self.scoped_frame_count += 1;
         let frame = self.scoped_frame_count;
 
