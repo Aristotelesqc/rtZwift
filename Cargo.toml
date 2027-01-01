@@ -16,6 +16,12 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rtzwift-schema = { path = "crates/rtzwift-schema" }
 
+# Only for tests/parser_sweep.rs. Cargo leaves these out of the DLL build.
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
