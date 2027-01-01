@@ -83,6 +83,8 @@ class Case:
     mesa_env: dict[str, str] = field(default_factory=dict)
     # The trace must hold the image presented by frame 2.
     presents: bool = True
+    # How many samples of the window the trace may hold, if that matters.
+    window_samples: int | None = None
     # An extension that must be missing for the case to mean anything.
     without_extension: str | None = None
     # The case fails when its known failure stops happening.
@@ -129,6 +131,8 @@ CASES = [
     Case("window-cleared-then-leave", "cleared_leave"),
     Case("window-clear-buffer-then-leave", "clear_buffer_leave"),
     Case("window-cleared-after-deleted-binding", "cleared_deleted"),
+    Case("window-drawn-before-reused-name", "reused_name"),
+    Case("window-cleared-between-targets", "clear_loop", window_samples=1),
     Case("delete-bound-fbo", "delete_bound", profile=CORE),
     Case("split-read-and-draw-fbo", "split"),
     Case("display-list", "display_list"),
@@ -694,6 +698,39 @@ def scene_cleared_deleted(h: Host):
     yield from write_window_again(h, clear)
 
 
+def scene_reused_name(h: Host):
+    extra = h.fbo(h.texture())
+    texture = h.texture()
+    h.bind(0)
+    yield
+    h.paint(80)
+    h.bind(extra)
+    h.glDeleteFramebuffers(1, c.byref(UINT(extra)))
+    # Without a clear, which would show the tracer the real binding.
+    h.glUniform4f(h.color_location, 0, 0, 200 / 255, 1)
+    h.glDrawArrays(4, 0, 3)
+    h.present_max = 200
+    # Drivers usually give the deleted name to the next framebuffer.
+    h.fbo(texture)
+    yield
+
+
+def scene_clear_loop(h: Host):
+    """Clearing the window before each target must not use up the samples."""
+    targets = [h.fbo(h.texture()) for _ in range(14)]
+    h.bind(0)
+    yield
+    for index, fbo in enumerate(targets):
+        h.bind(0)
+        h.glClear(COLOR_BIT)
+        h.bind(fbo)
+        h.paint(40 + index)
+    h.bind(0)
+    h.paint(200)
+    h.present_max = 200
+    yield
+
+
 def scene_named_blit(h: Host):
     fbo = h.fbo(h.texture())
     yield
@@ -1175,6 +1212,10 @@ def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | 
             failed["gpu_timing"] = f"expected {case.missed_timings} missed timing(s)"
         elif case.presents and (problem := final_image_problem(result["traces"][0], result["present_max"])):
             failed["final_image"] = problem
+        elif case.window_samples is not None and case.window_samples != (
+            count := len(re.findall(r"^seq=\d+ reason=\w+ fbo=0 ", result["traces"][0], re.M))
+        ):
+            failed["window_samples"] = f"{count} samples of the window, expected {case.window_samples}"
         elif case.scene == "depth" and (problem := depth_problem(result["traces"][0])):
             failed["depth_samples"] = problem
     return failed

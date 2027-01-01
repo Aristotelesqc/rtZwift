@@ -1523,8 +1523,15 @@ fn presented_image_is_sampled_after_the_last_window_write() {
         t.on_clear(GL_COLOR_BUFFER_BIT, b);
     };
 
+    // The same, but the next FBO takes the name of the deleted one (1, bound below).
+    let delete_bound_then_draw: Write = |t, b| {
+        bind(t, b, 1);
+        b.snapshot.draw_fbo = 0;
+        t.on_draw(DRAW, b);
+    };
+
     // (name, writes after the first window sample, final window sample expected)
-    let cases: [(&str, &[Write], bool); 8] = [
+    let cases: [(&str, &[Write], bool); 9] = [
         ("nothing", &[], false),
         ("draw", &[draw], true),
         ("clear", &[clear], true),
@@ -1533,6 +1540,7 @@ fn presented_image_is_sampled_after_the_last_window_write() {
         ("clear buffer", &[clear_buffer], true),
         ("depth clear buffer", &[clear_buffer_depth], false),
         ("delete then clear", &[delete_bound_then_clear], true),
+        ("delete then draw", &[delete_bound_then_draw], true),
     ];
     // With and without the sample limit reached by offscreen targets.
     for offscreen in [0, 20] {
@@ -1588,8 +1596,8 @@ fn returning_to_the_window_costs_one_sample_at_most() {
             tracer.on_draw(DRAW, &mut backend);
         }
     }
-    // Offscreen clears alone are not worth a sample.
-    for fbo in 2..6 {
+    // Clears alone are not worth a sample, except of the presented window.
+    for fbo in [2, 3, 0, 2, 3, 0, 2, 3, 0, 1] {
         tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, &mut backend);
         backend.snapshot.draw_fbo = fbo;
         tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
