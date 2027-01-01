@@ -328,8 +328,11 @@ fn init_writes_the_shipped_file_and_never_overwrites() {
 #[test]
 fn init_creates_no_directory() {
     let dir = directory("init-nowhere");
-    let refused = init(&dir.join("absent").join("config.toml"));
+    let target = dir.join("absent").join("config.toml");
+    let refused = init(&target);
     assert_eq!((refused.code, refused.stdout.as_str()), (1, ""));
+    let report = run(&["config", "init", target.to_str().expect("UTF-8"), "--json"]);
+    assert_eq!(report.json()["reason"], "directory-not-found");
     assert_eq!(fs::read_dir(&dir).expect("read").count(), 0);
 }
 
@@ -374,6 +377,9 @@ fn invalid_usage_returns_2() {
         &["config", "validate"],
         &["nonsense"],
         &["schema", "--nonsense"],
+        // It would describe a planned command as if it existed.
+        &["help", "status"],
+        &["config", "help", "save"],
     ] {
         let text = run(args);
         assert_eq!((text.code, text.stdout.as_str()), (2, ""), "{args:?}");

@@ -24,7 +24,11 @@ pub fn run(output: &Output, path: &Path) -> Exit {
         }
         Err(err) => {
             let message = format!("{shown}: cannot be created ({})", err.kind());
-            return output.failure(COMMAND, "not-writable", &message);
+            let reason = match err.kind() {
+                io::ErrorKind::NotFound => "directory-not-found",
+                _ => "not-writable",
+            };
+            return output.failure(COMMAND, reason, &message);
         }
     };
     if let Err(err) = file

@@ -16,7 +16,7 @@ use output::{Exit, Output};
 
 /// Check and create rtZwift settings. Zwift does not need to be running.
 #[derive(Parser)]
-#[command(name = "rtzwift-ctl", after_help = EXIT_CODES)]
+#[command(name = "rtzwift-ctl", after_help = EXIT_CODES, disable_help_subcommand = true)]
 struct Cli {
     /// Print one JSON object on standard output.
     #[arg(long, global = true)]
