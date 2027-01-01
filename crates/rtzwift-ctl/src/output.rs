@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 /// given another meaning.
 const FORMAT_VERSION: u32 = 1;
 
-/// The stable codes of ADR 0004 §3 in use so far. The others (3, 5 and 6) come
+/// The stable codes of ADR 0004 §3 in use so far. The others (3 and 5) come
 /// with the commands that need them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -20,6 +20,8 @@ pub enum Exit {
     Rejected = 2,
     /// Incompatible version or unsupported capability.
     Unsupported = 4,
+    /// Partial or inconclusive result.
+    Partial = 6,
 }
 
 impl From<Exit> for ExitCode {

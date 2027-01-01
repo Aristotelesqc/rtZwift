@@ -79,6 +79,22 @@ jobs:
           $version = target/release/rtzwift-ctl.exe --version
           if ($version -notmatch [regex]::Escape($env:RTZ_GIT_SHA)) { throw "Unexpected version: $version" }
 
+      # The tests use small synthetic DLLs. Only this step proves that doctor
+      # recognizes the real one and reads its revision.
+      - name: Try doctor on the release DLL
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory "$env:RUNNER_TEMP\doctor"
+          New-Item -ItemType File "$dir\ZwiftApp.exe" | Out-Null
+          Copy-Item config.toml $dir
+          Copy-Item target/release/rtzwift.dll "$dir\opengl32.dll"
+          $json = target/release/rtzwift-ctl.exe doctor $dir --json
+          $code = $LASTEXITCODE
+          $report = $json | ConvertFrom-Json
+          if ($code -ne 0 -or $report.next_launch -ne 'rtzwift-on' -or $report.proxy.revision -ne $env:RTZ_GIT_SHA) {
+            throw "Unexpected report (exit code $code): $json"
+          }
+
       - name: Write build metadata
         shell: pwsh
         run: |

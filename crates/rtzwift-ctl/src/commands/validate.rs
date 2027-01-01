@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use rtzwift_schema::{parse, Config, Parsed, Problem, ProblemKind, SETTINGS};
+use rtzwift_schema::{parse, Config, Parsed, Problem, ProblemKind, SettingValue, SETTINGS};
 use serde_json::{json, Map, Value};
 
 use super::schema::accepted;
@@ -29,63 +29,90 @@ pub fn run(output: &Output, path: &Path) -> Exit {
         }
     };
 
-    let (config, findings) = match std::str::from_utf8(&bytes) {
-        Ok(text) => {
-            let Parsed { config, problems } = parse(text);
-            let mut findings: Vec<_> = problems
-                .iter()
-                .map(|problem| Finding::new(problem, text, &config))
-                .collect();
-            findings.sort_by_key(|finding| finding.line);
-            (config, findings)
-        }
-        // The proxy reads nothing from such a file.
-        Err(_) => (Config::default(), vec![Finding::encoding(&bytes)]),
-    };
-
-    let exit = if findings.is_empty() {
+    let checked = Checked::new(&bytes);
+    let exit = if checked.is_valid() {
         Exit::Success
     } else {
         Exit::Rejected
     };
-    let effective: Map<String, Value> = SETTINGS
-        .iter()
-        .filter_map(|s| Some((s.key.to_owned(), json_value(config.get(s.key)?))))
-        .collect();
-    let report = json!({
-        "command": COMMAND,
-        "status": if findings.is_empty() { "valid" } else { "rejected" },
-        "problems": findings.iter().map(Finding::to_json).collect::<Vec<_>>(),
-        "effective": effective,
-    });
-    output.result(exit, report, &describe(path, &config, &findings))
+    let mut report = checked.to_json();
+    report["command"] = json!(COMMAND);
+    output.result(exit, report, &describe(path, &checked))
 }
 
-fn describe(path: &Path, config: &Config, findings: &[Finding]) -> String {
-    let count = match findings.len() {
-        0 => "no problem found".to_owned(),
-        1 => "1 problem".to_owned(),
-        n => format!("{n} problems"),
-    };
-    let mut text = format!("{}: {count}\n", path.display());
-    for finding in findings {
-        text.push('\n');
-        if let Some(line) = finding.line {
-            let _ = write!(text, "line {line}: ");
-        }
-        let _ = writeln!(text, "{}", finding.message);
-        if let Some(source) = &finding.source {
-            let _ = writeln!(text, "    {source}");
-        }
+fn describe(path: &Path, checked: &Checked) -> String {
+    let mut text = format!("{}: {}\n", path.display(), checked.count());
+    if !checked.is_valid() {
+        let _ = write!(text, "\n{}", checked.describe_problems());
     }
     text.push_str("\nWith this file, rtZwift uses:\n");
-    for value in SETTINGS
-        .iter()
-        .filter_map(|s| Some((s.key, config.get(s.key)?)))
-    {
-        let _ = writeln!(text, "    {} = {}", value.0, toml_value(value.1));
+    for (key, value) in checked.effective() {
+        let _ = writeln!(text, "    {key} = {}", toml_value(value));
     }
     text
+}
+
+/// The content of a `config.toml`, as the proxy would read it.
+pub struct Checked {
+    pub config: Config,
+    findings: Vec<Finding>,
+}
+
+impl Checked {
+    pub fn new(bytes: &[u8]) -> Self {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            // The proxy reads nothing from such a file.
+            return Self {
+                config: Config::default(),
+                findings: vec![Finding::encoding(bytes)],
+            };
+        };
+        let Parsed { config, problems } = parse(text);
+        let mut findings: Vec<_> = problems
+            .iter()
+            .map(|problem| Finding::new(problem, text, &config))
+            .collect();
+        findings.sort_by_key(|finding| finding.line);
+        Self { config, findings }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.findings.is_empty()
+    }
+
+    pub fn count(&self) -> String {
+        match self.findings.len() {
+            0 => "no problem found".to_owned(),
+            1 => "1 problem".to_owned(),
+            n => format!("{n} problems"),
+        }
+    }
+
+    /// One paragraph for each problem. It shows lines of the file, so it is for
+    /// the terminal only.
+    pub fn describe_problems(&self) -> String {
+        let paragraphs: Vec<String> = self.findings.iter().map(Finding::describe).collect();
+        paragraphs.join("\n")
+    }
+
+    /// Holds no text from the file, except accepted values.
+    pub fn to_json(&self) -> Value {
+        let effective: Map<String, Value> = self
+            .effective()
+            .map(|(key, value)| (key.to_owned(), json_value(value)))
+            .collect();
+        json!({
+            "status": if self.is_valid() { "valid" } else { "rejected" },
+            "problems": self.findings.iter().map(Finding::to_json).collect::<Vec<_>>(),
+            "effective": effective,
+        })
+    }
+
+    fn effective(&self) -> impl Iterator<Item = (&'static str, SettingValue<'_>)> {
+        SETTINGS
+            .iter()
+            .filter_map(|s| Some((s.key, self.config.get(s.key)?)))
+    }
 }
 
 struct Finding {
@@ -151,6 +178,18 @@ impl Finding {
             message: format!("{found}. Save it as UTF-8. rtZwift stays off."),
             source: None,
         }
+    }
+
+    fn describe(&self) -> String {
+        let mut text = String::new();
+        if let Some(line) = self.line {
+            let _ = write!(text, "line {line}: ");
+        }
+        let _ = writeln!(text, "{}", self.message);
+        if let Some(source) = &self.source {
+            let _ = writeln!(text, "    {source}");
+        }
+        text
     }
 
     fn to_json(&self) -> Value {

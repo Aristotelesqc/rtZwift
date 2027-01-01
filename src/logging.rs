@@ -466,6 +466,15 @@ impl Logger {
     }
 }
 
+/// The build, in one piece so that `rtzwift-ctl doctor` can read it in the DLL.
+const BUILD: &str = concat!(
+    "rtZwift v",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("RTZ_GIT_SHA"),
+    ")"
+);
+
 static GLOBAL_LOGGER: OnceLock<Option<Logger>> = OnceLock::new();
 
 fn init_global_logger() -> Option<Logger> {
@@ -495,21 +504,14 @@ fn init_global_logger() -> Option<Logger> {
         logger.log(
             LogLevel::Info,
             &format!(
-                "rtZwift v{} ({}) initialized (enabled=true, log_level={}, swap_log_interval={})",
-                env!("CARGO_PKG_VERSION"),
-                env!("RTZ_GIT_SHA"),
-                loaded.config.log_level,
-                loaded.config.swap_log_interval
+                "{BUILD} initialized (enabled=true, log_level={}, swap_log_interval={})",
+                loaded.config.log_level, loaded.config.swap_log_interval
             ),
         );
     } else {
         logger.log(
             LogLevel::Warn,
-            &format!(
-                "rtZwift v{} ({}) disabled by configuration",
-                env!("CARGO_PKG_VERSION"),
-                env!("RTZ_GIT_SHA"),
-            ),
+            &format!("{BUILD} disabled by configuration"),
         );
     }
 

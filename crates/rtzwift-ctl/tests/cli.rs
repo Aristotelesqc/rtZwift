@@ -346,7 +346,6 @@ fn planned_commands_return_4_and_are_not_listed() {
         &["trace", "now"],
         &["log", "tail", "--follow"],
         &["bench", "run", "--duration", "300"],
-        &["doctor", "some directory"],
         &["status", "--help"],
         &["config", "save"],
     ] {
@@ -359,7 +358,7 @@ fn planned_commands_return_4_and_are_not_listed() {
     }
     let help = run(&["--help"]);
     assert_eq!(help.code, 0);
-    for planned in ["status", "panic-off", "trace", "bench", "doctor", "set"] {
+    for planned in ["status", "panic-off", "trace", "bench", "set"] {
         let listed = help
             .stdout
             .lines()
@@ -375,6 +374,7 @@ fn invalid_usage_returns_2() {
         &[][..],
         &["config"],
         &["config", "validate"],
+        &["doctor"],
         &["nonsense"],
         &["schema", "--nonsense"],
         // It would describe a planned command as if it existed.
@@ -395,4 +395,345 @@ fn version_names_the_build() {
     let version = run(&["--version"]);
     assert_eq!(version.code, 0);
     assert!(version.stdout.starts_with("rtzwift-ctl 0.1.0 ("));
+}
+
+/// The smallest 64-bit DLL that says what `name` it was built as, followed by
+/// `data`. Not loadable, but it has every part `doctor` looks at.
+fn dll(name: &str, data: &str) -> Vec<u8> {
+    const SECTION_START: u32 = 0x200;
+    const SECTION_RVA: u32 = 0x1000;
+    let mut section = vec![0u8; 40];
+    // Export directory: the RVA of the name is its fourth field.
+    section[12..16].copy_from_slice(&(SECTION_RVA + 40).to_le_bytes());
+    section.extend(name.as_bytes());
+    section.push(0);
+    section.extend(data.as_bytes());
+    let size = section.len() as u32;
+
+    let mut file = vec![0u8; SECTION_START as usize];
+    let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"MZ");
+    put(0x3C, &0x40u32.to_le_bytes());
+    put(0x40, b"PE\0\0");
+    put(0x44, &0x8664u16.to_le_bytes());
+    put(0x46, &1u16.to_le_bytes()); // sections
+    put(0x54, &240u16.to_le_bytes()); // size of the optional header
+    put(0x58, &0x20Bu16.to_le_bytes());
+    put(0x58 + 108, &16u32.to_le_bytes()); // data directories
+    put(0x58 + 112, &SECTION_RVA.to_le_bytes());
+    put(0x58 + 116, &40u32.to_le_bytes());
+    let header = 0x58 + 240;
+    put(header + 8, &size.to_le_bytes());
+    put(header + 12, &SECTION_RVA.to_le_bytes());
+    put(header + 16, &size.to_le_bytes());
+    put(header + 20, &SECTION_START.to_le_bytes());
+    file.extend(section);
+    file
+}
+
+fn rtzwift_dll() -> Vec<u8> {
+    dll(
+        "rtzwift.dll",
+        "rtZwift v then rtZwift v0.1.0 (0123456789ab-dirty) ok",
+    )
+}
+
+/// A Zwift directory with these files beside an empty `ZwiftApp.exe`.
+fn zwift(test: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = directory(test);
+    for (name, content) in [("ZwiftApp.exe", &b""[..])].iter().chain(files) {
+        fs::write(dir.join(name), content).expect("write");
+    }
+    dir
+}
+
+fn doctor(dir: &Path) -> Run {
+    run(&["doctor".as_ref(), dir.as_os_str()])
+}
+
+fn doctor_json(dir: &Path) -> (i32, Value) {
+    let report = run(&["doctor".as_ref(), dir.as_os_str(), "--json".as_ref()]);
+    (report.code, report.json())
+}
+
+fn kinds(report: &Value) -> Vec<&str> {
+    let problems = report["problems"].as_array().expect("problems");
+    problems
+        .iter()
+        .map(|p| p["kind"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn doctor_describes_a_working_installation() {
+    let dir = zwift(
+        "doctor-on",
+        &[
+            ("opengl32.dll", &rtzwift_dll()),
+            ("config.toml", SHIPPED_CONFIG.as_bytes()),
+        ],
+    );
+    let text = doctor(&dir);
+    assert_eq!((text.code, text.stderr.as_str()), (0, ""));
+    for expected in ["0123456789ab-dirty", "no problem found", "hooks on"] {
+        assert!(text.stdout.contains(expected), "{}", text.stdout);
+    }
+    let (code, report) = doctor_json(&dir);
+    assert_eq!(code, 0);
+    assert_eq!(
+        report,
+        json!({
+            "format_version": 1,
+            "command": "doctor",
+            "status": "ok",
+            "next_launch": "rtzwift-on",
+            "host": { "status": "present" },
+            "proxy": { "status": "rtzwift", "revision": "0123456789ab-dirty" },
+            "config": {
+                "status": "valid",
+                "problems": [],
+                "effective": {
+                    "enabled": true,
+                    "log_level": "info",
+                    "swap_log_interval": 600,
+                    "trace_hotkey": "",
+                    "trace_on_frame": 0,
+                },
+            },
+            "problems": [],
+        })
+    );
+}
+
+#[test]
+fn doctor_accepts_stock_and_deliberately_disabled() {
+    let dll = rtzwift_dll();
+    for (name, files, next) in [
+        ("doctor-stock", &[][..], "stock"),
+        (
+            "doctor-off",
+            &[
+                ("opengl32.dll", &dll[..]),
+                ("config.toml", b"enabled = false\n"),
+            ],
+            "rtzwift-off",
+        ),
+    ] {
+        let dir = zwift(name, files);
+        assert_eq!(doctor(&dir).code, 0, "{name}");
+        let (code, report) = doctor_json(&dir);
+        assert_eq!(code, 0, "{name}");
+        assert_eq!(report["status"], "ok", "{name}");
+        assert_eq!(report["next_launch"], next, "{name}");
+    }
+}
+
+#[test]
+fn doctor_reports_each_problem() {
+    let ours = rtzwift_dll();
+    let foreign = dll("ReShade64.dll", "rtZwift v0.1.0 (0123456789ab)");
+    let cut = &ours[..ours.len() - 1];
+    let on = SHIPPED_CONFIG.as_bytes();
+    for (name, files, kind, next) in [
+        (
+            "foreign",
+            &[("opengl32.dll", &foreign[..]), ("config.toml", on)][..],
+            "other-dll",
+            json!("other-dll"),
+        ),
+        (
+            "cut",
+            &[("opengl32.dll", cut), ("config.toml", on)],
+            "damaged-dll",
+            Value::Null,
+        ),
+        (
+            "empty-dll",
+            &[("opengl32.dll", b""), ("config.toml", on)],
+            "damaged-dll",
+            Value::Null,
+        ),
+        (
+            "not-renamed",
+            &[("rtzwift.dll", &ours), ("config.toml", on)],
+            "dll-not-renamed",
+            json!("stock"),
+        ),
+        (
+            "no-config",
+            &[("opengl32.dll", &ours)],
+            "config-missing",
+            json!("rtzwift-off"),
+        ),
+        (
+            "bad-config",
+            &[
+                ("opengl32.dll", &ours),
+                ("config.toml", b"enabled = true\nlog_level = 3\n"),
+            ],
+            "config-rejected",
+            json!("rtzwift-on"),
+        ),
+        (
+            "off-by-mistake",
+            &[("opengl32.dll", &ours), ("config.toml", b"enabled = 1\n")],
+            "config-rejected",
+            json!("rtzwift-off"),
+        ),
+    ] {
+        let dir = zwift(&format!("doctor-{name}"), files);
+        let text = doctor(&dir);
+        assert_eq!((text.code, text.stderr.as_str()), (2, ""), "{name}");
+        let (code, report) = doctor_json(&dir);
+        assert_eq!(code, 2, "{name}");
+        assert_eq!(report["status"], "problems", "{name}");
+        assert_eq!(kinds(&report), [kind], "{name}");
+        assert_eq!(report["next_launch"], next, "{name}");
+        assert_eq!(
+            report["next_launch_unknown_because"].is_string(),
+            next.is_null()
+        );
+        let message = report["problems"][0]["message"].as_str().unwrap();
+        assert!(text.stdout.contains(message), "{}", text.stdout);
+    }
+}
+
+#[test]
+fn doctor_shows_the_line_of_a_configuration_mistake() {
+    let dir = zwift(
+        "doctor-line",
+        &[("config.toml", b"enabled = true\nlog_level = 3\n")],
+    );
+    let text = doctor(&dir);
+    assert!(
+        text.stdout.contains("line 2: log_level must be one of"),
+        "{}",
+        text.stdout
+    );
+    let (_, report) = doctor_json(&dir);
+    assert_eq!(report["config"]["problems"][0]["line"], 2);
+}
+
+#[test]
+fn doctor_says_when_the_directory_is_not_the_one_of_zwift() {
+    let (code, report) = doctor_json(&directory("doctor-elsewhere"));
+    assert_eq!(code, 2);
+    assert_eq!(kinds(&report), ["host-missing"]);
+    assert_eq!(report["host"]["status"], "absent");
+    assert_eq!(report["next_launch"], Value::Null);
+}
+
+#[test]
+fn doctor_returns_6_when_something_could_not_be_checked() {
+    for (name, unreadable) in [("dll", "opengl32.dll"), ("config", "config.toml")] {
+        let dir = zwift(
+            &format!("doctor-unreadable-{name}"),
+            &[
+                ("opengl32.dll", &rtzwift_dll()),
+                ("config.toml", SHIPPED_CONFIG.as_bytes()),
+            ],
+        );
+        fs::remove_file(dir.join(unreadable)).expect("remove");
+        fs::create_dir(dir.join(unreadable)).expect("create");
+        assert_eq!(doctor(&dir).code, 6, "{name}");
+        let (code, report) = doctor_json(&dir);
+        assert_eq!(code, 6, "{name}");
+        assert_eq!(report["status"], "inconclusive");
+        assert_eq!(kinds(&report), [""; 0]);
+        assert_eq!(report["next_launch"], Value::Null);
+        let part = if name == "dll" { "proxy" } else { "config" };
+        assert_eq!(report[part]["status"], "unknown");
+        assert_eq!(report[part]["unknown_because"], "unreadable");
+    }
+}
+
+#[test]
+fn doctor_says_when_the_dll_gives_no_revision() {
+    for data in ["", "rtZwift v0.1.0 (unknown)", "rtZwift v0.1.0 (MARKER)"] {
+        let dir = zwift(
+            "doctor-revision",
+            &[("opengl32.dll", &dll("rtzwift.dll", data))],
+        );
+        let (_, report) = doctor_json(&dir);
+        assert_eq!(report["proxy"]["status"], "rtzwift");
+        assert_eq!(report["proxy"]["revision"], Value::Null);
+        assert!(report["proxy"]["revision_unknown_because"].is_string());
+    }
+}
+
+#[test]
+fn doctor_needs_an_existing_directory() {
+    let dir = zwift("doctor-nowhere", &[]);
+    for (path, reason) in [
+        (dir.join("absent"), "directory-not-found"),
+        (dir.join("ZwiftApp.exe"), "not-a-directory"),
+    ] {
+        let text = doctor(&path);
+        assert_eq!((text.code, text.stdout.as_str()), (1, ""));
+        assert!(!text.stderr.is_empty());
+        let (code, report) = doctor_json(&path);
+        assert_eq!((code, &report["reason"]), (1, &json!(reason)));
+    }
+}
+
+#[test]
+fn doctor_writes_nothing_and_keeps_private_text_out_of_the_json() {
+    let content = "enabled = \"MARKER\" # MARKER\nMARKER = \"MARKER\"\n";
+    let dir = zwift(
+        "doctor-MARKER",
+        &[
+            ("opengl32.dll", &dll("MARKER.dll", "MARKER")),
+            ("config.toml", content.as_bytes()),
+        ],
+    );
+    let state = || {
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .expect("read")
+            .map(|entry| {
+                let path = entry.expect("entry").path();
+                let modified = path.metadata().and_then(|m| m.modified()).expect("date");
+                (fs::read(&path).expect("read"), path, modified)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = state();
+    assert_eq!(doctor(&dir).code, 2);
+    let (code, report) = doctor_json(&dir);
+    assert_eq!(code, 2);
+    assert!(!report.to_string().contains("MARKER"), "{report}");
+    assert_eq!(state(), before);
+}
+
+/// A damaged file can hold any number where a position is expected.
+#[test]
+fn doctor_survives_a_dll_with_wrong_positions() {
+    let good = rtzwift_dll();
+    for at in (0x3C..0x40)
+        .chain(0x46..0x48)
+        .chain(0x54..0x5A)
+        .chain(0xC4..0xD0)
+        .chain(0x148..0x160)
+    {
+        let mut bad = good.clone();
+        bad[at] = 0xFF;
+        let dir = zwift("doctor-positions", &[("opengl32.dll", &bad)]);
+        assert_eq!(doctor(&dir).code, 2, "byte {at:#x}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn doctor_does_not_take_the_windows_dll_for_rtzwift() {
+    let system = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32")
+        .join("opengl32.dll");
+    let dir = zwift(
+        "doctor-system",
+        &[("opengl32.dll", &fs::read(system).expect("read"))],
+    );
+    let (code, report) = doctor_json(&dir);
+    assert_eq!(code, 2);
+    assert_eq!(kinds(&report), ["other-dll"]);
 }

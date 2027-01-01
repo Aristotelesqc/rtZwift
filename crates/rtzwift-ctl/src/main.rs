@@ -4,6 +4,7 @@
 //! the proxy, never starts or stops Zwift, and never prompts.
 
 mod commands;
+mod dll;
 mod output;
 
 use std::ffi::OsString;
@@ -14,7 +15,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use output::{Exit, Output};
 
-/// Check and create rtZwift settings. Zwift does not need to be running.
+/// Check an rtZwift installation and its settings. Zwift does not need to be running.
 #[derive(Parser)]
 #[command(name = "rtzwift-ctl", after_help = EXIT_CODES, disable_help_subcommand = true)]
 struct Cli {
@@ -29,8 +30,9 @@ const EXIT_CODES: &str = "\
 Exit codes:
   0  success
   1  the operation failed
-  2  invalid usage, or the file is rejected
-  4  not available in this version";
+  2  invalid usage, or a problem was found in the files
+  4  not available in this version
+  6  something could not be checked";
 
 #[derive(Subcommand)]
 enum Command {
@@ -39,6 +41,11 @@ enum Command {
     /// Check or create a config.toml file.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Report what is in a Zwift directory, and what the next launch would do.
+    Doctor {
+        /// The directory that holds ZwiftApp.exe. It is only read.
+        directory: PathBuf,
+    },
 
     // Planned in ADR 0004. They answer with code 4 and stay out of the help.
     #[command(hide = true)]
@@ -55,8 +62,6 @@ enum Command {
     Log(Planned),
     #[command(hide = true)]
     Bench(Planned),
-    #[command(hide = true)]
-    Doctor(Planned),
 }
 
 #[derive(Subcommand)]
@@ -110,6 +115,7 @@ fn run(output: &Output, command: Command) -> Exit {
         Command::Schema => commands::schema::run(output),
         Command::Config(ConfigCommand::Validate { file }) => commands::validate::run(output, &file),
         Command::Config(ConfigCommand::Init { file }) => commands::init::run(output, &file),
+        Command::Doctor { directory } => commands::doctor::run(output, &directory),
         Command::Config(ConfigCommand::Save(_))
         | Command::Status(_)
         | Command::Get(_)
@@ -117,7 +123,6 @@ fn run(output: &Output, command: Command) -> Exit {
         | Command::PanicOff(_)
         | Command::Trace(_)
         | Command::Log(_)
-        | Command::Bench(_)
-        | Command::Doctor(_) => output.unavailable(),
+        | Command::Bench(_) => output.unavailable(),
     }
 }

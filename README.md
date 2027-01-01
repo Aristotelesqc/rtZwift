@@ -45,7 +45,7 @@ To turn `rtZwift` off, set `enabled = false` **and restart Zwift**: the file is 
 
 Logs are scrubbed of user names and paths. They go beside the DLL, or to `%LOCALAPPDATA%\rtZwift\` and then `%TEMP%\` when that folder is not writable.
 
-## Checking your settings with `rtzwift-ctl`
+## Checking an installation with `rtzwift-ctl`
 
 `rtzwift-ctl.exe` is a small command-line program. CI publishes it as its own download, `rtzwift-ctl-<revision>`. Keep it **outside** the Zwift directory. It needs neither Zwift nor a running proxy, and it never installs anything.
 
@@ -53,13 +53,15 @@ Logs are scrubbed of user names and paths. They go beside the DLL, or to `%LOCAL
 .\rtzwift-ctl.exe schema
 .\rtzwift-ctl.exe config validate "C:\path\to\config.toml"
 .\rtzwift-ctl.exe config init .\config.toml
+.\rtzwift-ctl.exe doctor "C:\path\to\Zwift"
 ```
 
 - `schema` lists every setting, what it accepts and its default.
 - `config validate` reports each mistake with its line, and the values rtZwift would use. An unknown setting counts as a mistake, because rtZwift ignores it and only says so in its log.
 - `config init` writes the commented `config.toml` shipped with the DLL. It never overwrites a file.
+- `doctor` looks at a Zwift directory and says what the next launch would do: start without rtZwift, with its hooks on or off, or with another program's `opengl32.dll`. It names the revision of the installed DLL and reports a damaged or unrenamed DLL, and a missing or faulty `config.toml`. It only reads files, so it does not prove that rtZwift works in Zwift.
 
-Add `--json` for one JSON object without local paths or text from your file. Exit codes: 0 success, 1 the operation failed, 2 invalid usage or rejected file, 4 not available in this version. The other commands of ADR 0004 (#40, #41, #42) return 4 for now.
+Add `--json` for one JSON object without local paths or text from your file. Exit codes: 0 success, 1 the operation failed, 2 invalid usage or a problem found in the files, 4 not available in this version, 6 something could not be checked. The other commands of ADR 0004 (#41, #42) return 4 for now.
 
 ## Build provenance
 
