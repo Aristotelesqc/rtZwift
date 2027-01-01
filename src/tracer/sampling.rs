@@ -149,7 +149,15 @@ impl FrameTracer {
             return;
         }
         if !self.sampled_fbos.insert(fbo) && reason != SampleReason::BeforePresent {
+            if fbo == 0 {
+                // The window was written again since its sample: what is presented
+                // must still be sampled.
+                self.written_fbos.insert(0);
+            }
             return;
+        }
+        if fbo == 0 {
+            self.written_fbos.remove(&0);
         }
 
         let saved_read_fbo = backend.save_and_bind_read_fbo(fbo);

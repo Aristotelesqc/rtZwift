@@ -87,9 +87,15 @@ class Case:
     without_extension: str | None = None
     # The case fails when its known failure stops happening.
     known_failure: KnownFailure | None = None
-    # How often the tracer must leave a window that stopped presenting. Each
-    # switch in these cases also abandons the capture that was running there.
+    # How often the tracer must leave a window that stopped presenting while a
+    # capture is running there, which abandons that capture.
     window_switches: int = 0
+    # Accepted numbers of switches to the last window after the trace is
+    # complete. A capture runs from swap 1 to swap 2, so a switch that abandons
+    # nothing can only come later.
+    late_switches: tuple[int, ...] = (0,)
+    # Added to config.toml in trace mode.
+    trace_config: str = ""
     # Timestamp pairs that the traced context lost to an abandoned capture.
     missed_timings: int = 0
 
@@ -119,6 +125,10 @@ CASES = [
         "fifteen-draws-then-named-blit",
         "named_blit",
     ),
+    Case("window-redrawn-then-leave", "redrawn_leave"),
+    Case("window-cleared-then-leave", "cleared_leave"),
+    Case("window-clear-buffer-then-leave", "clear_buffer_leave"),
+    Case("window-cleared-after-deleted-binding", "cleared_deleted"),
     Case("delete-bound-fbo", "delete_bound", profile=CORE),
     Case("split-read-and-draw-fbo", "split"),
     Case("display-list", "display_list"),
@@ -129,7 +139,11 @@ CASES = [
     Case("overlay-plane-swap", "overlay_swap"),
     Case("replaced-window", "replaced_window", window_switches=1, missed_timings=1),
     Case("replaced-window-and-context", "replaced_context", window_switches=1),
-    Case("kept-window", "kept_window"),
+    # Whether the tracer still watches presents after the trace depends on when
+    # the driver returns the GPU timing, so a late switch may or may not happen.
+    Case("kept-window", "kept_window", late_switches=(0, 1)),
+    # With a hotkey set, the tracer always watches presents. Nobody presses F24.
+    Case("kept-window-watched", "kept_window", late_switches=(1,), trace_config='trace_hotkey = "F24"\n'),
     Case("forward-compatible-3.1", "fbo", (3, 1), 0, FORWARD_COMPATIBLE, {"MESA_GL_VERSION_OVERRIDE": "3.1"}),
     Case("array-layer-3.3", "array", (3, 3), mesa_env=GL33),
     Case("cube-face-3.3", "cube", (3, 3), mesa_env=GL33),
@@ -209,6 +223,7 @@ MODERN = {
     "glBindBuffer": (None, UINT, UINT),
     "glBufferData": (None, UINT, c.c_ssize_t, PTR, UINT),
     "glClampColor": (None, UINT, UINT),
+    "glClearBufferfv": (None, UINT, INT, PTR),
     "glGenQueries": (None, INT, PTR),
     "glBeginQuery": (None, UINT, UINT),
     "glEndQuery": (None, UINT),
@@ -631,6 +646,54 @@ def scene_many_deleted(h: Host):
     yield
 
 
+def write_window_again(h: Host, write):
+    """The window is sampled when `scene` is bound, then `write` changes it."""
+    scene = h.fbo(h.texture())
+    h.bind(0)
+    yield
+    h.paint(80)
+    h.bind(scene)
+    h.bind(0)
+    write()
+    h.present_max = 200
+    h.bind(scene)
+    yield
+
+
+def scene_redrawn_leave(h: Host):
+    def draw() -> None:
+        h.glUniform4f(h.color_location, 0, 0, 200 / 255, 1)
+        h.glDrawArrays(4, 0, 3)
+
+    yield from write_window_again(h, draw)
+
+
+def scene_cleared_leave(h: Host):
+    def clear() -> None:
+        h.glClearColor(200 / 255, 0, 0, 1)
+        h.glClear(COLOR_BIT)
+
+    yield from write_window_again(h, clear)
+
+
+def scene_clear_buffer_leave(h: Host):
+    yield from write_window_again(h, lambda: h.glClearBufferfv(0x1800, 0, (FLOAT * 4)(200 / 255, 0, 0, 1)))
+
+
+def scene_cleared_deleted(h: Host):
+    extra = h.fbo(h.texture())
+    h.bind(0)
+
+    def clear() -> None:
+        # Deleting the bound framebuffer binds 0 without a glBindFramebuffer call.
+        h.bind(extra)
+        h.glDeleteFramebuffers(1, c.byref(UINT(extra)))
+        h.glClearColor(200 / 255, 0, 0, 1)
+        h.glClear(COLOR_BIT)
+
+    yield from write_window_again(h, clear)
+
+
 def scene_named_blit(h: Host):
     fbo = h.fbo(h.texture())
     yield
@@ -827,7 +890,8 @@ def scene_kept_window(h: Host):
     h.present_max = 200
     h.read("window", 0, 200)
     yield
-    # The trace is complete: losing its window now must not repeat it.
+    # The trace is complete: losing its window now must not repeat it. The
+    # tracer may move to the other window (ADR 0005).
     h.show(other)
     for _ in range(FOREIGN_PRESENTS + 5):
         present_filler(h)
@@ -942,6 +1006,7 @@ def child_main(argv: list[str]) -> int:
         host.checkpoint("after swap 2")
         next(frames, None)
         host.checkpoint("end")
+        result["last_window"] = host.window
         host.close()
         result.update(
             errors=host.errors,
@@ -989,7 +1054,7 @@ def run_child(options: Options, case: Case, mode: str, fault: str = "none") -> d
     dll = options.system_dll
     if MODES[mode] is not None:
         shutil.copy2(options.proxy_dll, case_dir / "opengl32.dll")
-        config = LOSSY_CONFIGS.get(fault, MODES[mode])
+        config = LOSSY_CONFIGS.get(fault, MODES[mode] + (case.trace_config if mode == "trace" else ""))
         (case_dir / "config.toml").write_text(config, encoding="ascii")
         dll = child_path(case_dir / "opengl32.dll")
     script = child_path(pathlib.Path(__file__).resolve())
@@ -1036,7 +1101,7 @@ def first_difference(actual: dict, reference: dict) -> str | None:
 
 def final_image_problem(trace: str, present_max: float) -> str | None:
     """The last write to the window must be followed by a sample of the window."""
-    writes = re.findall(r"^seq=(\d+) count=(\d+) (?:DrawArrays|Clear |Blit)", trace, re.M)
+    writes = re.findall(r"^seq=(\d+) count=(\d+) (?:DrawArrays|Clear|Blit)", trace, re.M)
     last_write = max((int(seq) for seq, _ in writes), default=0)
     samples = re.findall(r"^seq=(\d+) reason=\w+ fbo=0 .*?color_stats=(?:Some\(ColorStats \{(.*?)\}|None)", trace, re.M)
     if not samples or int(samples[-1][0]) < last_write:
@@ -1090,10 +1155,16 @@ def judge(case: Case, mode: str, result: dict, stock: dict, expected_sha: str | 
     if mode == "trace":
         switches = [line for line in (result["log"] or "").splitlines() if "frame tracer switched to scope" in line]
         window = f"hwnd={result['window']:#x} "
-        if len(switches) != case.window_switches:
-            failed["window_switches"] = f"{len(switches)} logged, expected {case.window_switches}"
-        elif any(window not in line or "capture in progress was abandoned" not in line for line in switches):
-            failed["window_switches"] = "the log names another window or no abandoned capture"
+        last_window = f"hwnd={result['last_window']:#x} "
+        abandoned = [line for line in switches if "capture in progress was abandoned" in line]
+        late = [line for line in switches if line not in abandoned]
+        if len(abandoned) != case.window_switches:
+            failed["window_switches"] = f"{len(abandoned)} abandoned a capture, expected {case.window_switches}"
+        elif len(late) not in case.late_switches:
+            expected = " or ".join(map(str, case.late_switches))
+            failed["window_switches"] = f"{len(late)} without an abandoned capture, expected {expected}"
+        elif any(window not in line for line in abandoned) or any(last_window not in line for line in late):
+            failed["window_switches"] = "the log names another window"
         if len(result["traces"]) != 1:
             failed["trace_file"] = f"expected one trace, found {len(result['traces'])}"
         elif "truncated=false" not in result["traces"][0]:
@@ -1218,6 +1289,7 @@ def self_test(options: Options, jobs: int) -> int:
         problems += late_stock is None
         print(f"{'FAILED' if late_stock is None else 'PASSED':14}self-test late_exit in stock: {late_stock}")
     problems += not judge_self_test()
+    problems += not switch_self_test()
     return 1 if problems else 0
 
 
@@ -1226,7 +1298,7 @@ def judge_self_test() -> bool:
     known = KnownFailure("final_image", "was not sampled", "self-test")
     case = Case("self-test", "window", known_failure=known)
     child = {"errors": [], "expectation_errors": [], "pixels": {}, "state": {}, "log": None, "traces": []}
-    child.update(missing_output=[], window_readable=False, present_max=200, window=1)
+    child.update(missing_output=[], window_readable=False, present_max=200, window=1, last_window=1)
     stats = "seq=1 reason=BeforePresent fbo=0 color_stats=Some(ColorStats { max: 0.0 })"
 
     def report(trace: str) -> dict:
@@ -1241,6 +1313,33 @@ def judge_self_test() -> bool:
         and len(expected["not_checked"]) == len(MODES) - 1,
         "known failure with another symptom fails": other["status"] == "failed",
     }
+    for name, passed in verdicts.items():
+        print(f"{'PASSED' if passed else 'FAILED':14}self-test {name}")
+    return all(verdicts.values())
+
+
+def switch_self_test() -> bool:
+    """Only a harmless switch to the last window may follow a complete trace."""
+    case = next(case for case in CASES if case.name == "kept-window")
+    trace = (
+        "frame=2 hwnd=0x1 truncated=false\n missed_samples=0 \n"
+        "seq=1 reason=BeforePresent fbo=0 color_stats=Some(ColorStats { max: 0.784 })\n"
+    )
+    child = {"errors": [], "pixels": {}, "state": {}, "missing_output": [], "traces": [trace]}
+    child.update(present_max=200, window=1, last_window=2)
+    late = "frame tracer switched to scope hglrc=0x9 hwnd=0x2 because its window stopped presenting\n"
+    abandoned = late.replace("\n", "; the capture in progress was abandoned\n")
+    verdicts = {}
+    for name, log, accepted in [
+        ("no switch", "", True),
+        ("one late switch", late, True),
+        ("two late switches", late * 2, False),
+        ("an abandoned capture", abandoned, False),
+        ("a late switch to the traced window", late.replace("0x2", "0x1"), False),
+    ]:
+        failed = judge(case, "trace", {**child, "log": log}, child, None)
+        passed = not failed if accepted else list(failed) == ["window_switches"]
+        verdicts[f"kept window with {name} {'passes' if accepted else 'fails'}"] = passed
     for name, passed in verdicts.items():
         print(f"{'PASSED' if passed else 'FAILED':14}self-test {name}")
     return all(verdicts.values())
