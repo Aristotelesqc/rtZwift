@@ -27,7 +27,9 @@ pub struct Problem {
     pub kind: ProblemKind,
     /// The known setting concerned, if any.
     pub key: Option<&'static str>,
-    /// Byte range in the input text, if the problem has a position.
+    /// Byte range in the input text, if the problem has a position. A
+    /// [`Missing`](ProblemKind::Missing) setting has none, so callers must
+    /// handle `None`.
     pub span: Option<Range<usize>>,
 }
 
@@ -99,7 +101,9 @@ fn with_positions(found: Vec<(ProblemKind, &str)>, text: &str, clean: &str) -> V
         let (key, item) = document.as_ref()?.get_key_value(name)?;
         let span = match kind {
             ProblemKind::Unknown => key.span(),
-            _ => item.span(),
+            // A table that exists only through dotted names has no position of
+            // its own, so point at the setting's name.
+            _ => item.span().or_else(|| key.span()),
         };
         span.map(|span| shift(span, offset))
     };
@@ -315,6 +319,18 @@ mod tests {
                 (ProblemKind::Unknown, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_setting_written_as_a_dotted_key_is_located_by_its_name() {
+        for text in [
+            "enabled = true\nlog_level.c = 2\n",
+            "enabled = true\n[log_level.c]\nx = 1\n",
+        ] {
+            let parsed = parse(text);
+            assert_eq!(parsed.problems.len(), 1, "{text:?}");
+            assert_eq!(slice(text, &parsed.problems[0]), "log_level", "{text:?}");
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ Exit code 6 means that nothing failed but that some checks could not run, such a
 A change to the `config.toml` parser needs no OpenGL. [`tests/parser_sweep.rs`](../../tests/parser_sweep.rs) compares it with the parser it replaced and runs on any system. `cargo test` includes the quick sweep. Run the full one after such a change:
 
 ```powershell
-cargo test --release --test parser_sweep -- --ignored --nocapture
+cargo test --release --test parser_sweep '--' --ignored --nocapture
 ```
 
 Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only, and so is the CI job that runs `scripts/test_gl_host.py` on Windows with Mesa. A pull request that has none of the three levels should say so.
