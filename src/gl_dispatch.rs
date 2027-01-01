@@ -231,6 +231,9 @@ pub struct ModernGlTable {
     sentinel_logged: [AtomicBool; MODERN_PROC_COUNT],
     #[cfg(windows)]
     pub proxy_objects: Mutex<crate::tracer::real_gl::ProxyGlObjects>,
+    /// The proof pass of this context (ADR 0003).
+    #[cfg(windows)]
+    pub pass: Mutex<crate::proof::pass::PassContext>,
 }
 
 impl Default for ModernGlTable {
@@ -242,6 +245,8 @@ impl Default for ModernGlTable {
             sentinel_logged: [const { AtomicBool::new(false) }; MODERN_PROC_COUNT],
             #[cfg(windows)]
             proxy_objects: Mutex::new(crate::tracer::real_gl::ProxyGlObjects::default()),
+            #[cfg(windows)]
+            pass: Mutex::default(),
         }
     }
 }
@@ -530,7 +535,12 @@ mod platform {
         set_tls_current_hglrc(real_current_hglrc());
     }
 
-    pub fn real_get_proc_address(name_cstr: *const u8) -> usize {
+    /// The driver's own address, or a failure value (see [`is_wgl_sentinel`]).
+    pub fn real_proc_address(name: &CStr) -> usize {
+        real_get_proc_address(name.as_ptr().cast())
+    }
+
+    fn real_get_proc_address(name_cstr: *const u8) -> usize {
         unsafe {
             let Some(p) = try_resolve_probe_export_ptr(IDX_WGL_GET_PROC_ADDRESS) else {
                 return 0;
@@ -661,7 +671,13 @@ mod platform {
 
     #[inline]
     fn with_active_tracer<F: FnOnce()>(f: F) {
-        if hooks::hot_hook_mask() == 0 {
+        with_active_work(hooks::MASK_TRACING, f);
+    }
+
+    /// Runs `f` only if `work` is active. Each kind of work tests its own bit.
+    #[inline]
+    fn with_active_work<F: FnOnce()>(work: u8, f: F) {
+        if hooks::hot_hook_mask() & work == 0 {
             return;
         }
         let _err = LastErrorGuard::capture();
@@ -1129,6 +1145,7 @@ mod platform {
             return;
         };
         set_current_conditional_render(true);
+        with_active_work(hooks::MASK_PROOF_ACTIVE, hooks::note_conditional_render);
         with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: true }));
         let f: unsafe extern "system" fn(u32, u32) = core::mem::transmute(p.as_ptr());
         f(id, mode);
@@ -1139,6 +1156,7 @@ mod platform {
             return;
         };
         set_current_conditional_render(false);
+        with_active_work(hooks::MASK_PROOF_ACTIVE, hooks::note_conditional_render);
         with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: false }));
         let f: unsafe extern "system" fn() = core::mem::transmute(p.as_ptr());
         f();
@@ -1149,6 +1167,7 @@ mod platform {
             return;
         };
         set_current_conditional_render(true);
+        with_active_work(hooks::MASK_PROOF_ACTIVE, hooks::note_conditional_render);
         with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: true }));
         let f: unsafe extern "system" fn(u32, u32) = core::mem::transmute(p.as_ptr());
         f(id, mode);
@@ -1159,6 +1178,7 @@ mod platform {
             return;
         };
         set_current_conditional_render(false);
+        with_active_work(hooks::MASK_PROOF_ACTIVE, hooks::note_conditional_render);
         with_active_tracer(|| hooks::trace_event(EventKind::ConditionalRender { active: false }));
         let f: unsafe extern "system" fn() = core::mem::transmute(p.as_ptr());
         f();
@@ -1451,6 +1471,9 @@ mod platform {
             return;
         };
         with_active_tracer(|| hooks::trace_debug_group(true, debug_label_supplied(len, msg)));
+        with_active_work(hooks::MASK_PROOF_ACTIVE, || unsafe {
+            crate::proof::on_debug_group(len, msg);
+        });
         let f: unsafe extern "system" fn(u32, u32, i32, *const u8) =
             core::mem::transmute(p.as_ptr());
         f(src, id, len, msg);
@@ -1595,7 +1618,8 @@ mod platform {
 
 #[cfg(windows)]
 pub use platform::{
-    maybe_wrap_proc, real_current_dc, real_current_hglrc, refresh_current_context, resolve_internal,
+    maybe_wrap_proc, real_current_dc, real_current_hglrc, real_proc_address,
+    refresh_current_context, resolve_internal,
 };
 
 #[cfg(test)]

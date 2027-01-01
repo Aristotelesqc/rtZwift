@@ -12,7 +12,7 @@ use crate::config::{is_enabled, LoadedConfig};
 
 /// Active frame-tracing bit in [`HOT_HOOK_MASK`].
 pub const MASK_TRACING: u8 = 1 << 0;
-/// Reserved active proof-pass bit in [`HOT_HOOK_MASK`] (ADR 0003 / PR 2b).
+/// Active proof-pass bit in [`HOT_HOOK_MASK`] (ADR 0003).
 pub const MASK_PROOF_ACTIVE: u8 = 1 << 1;
 
 /// Global relaxed atomic work-bit mask (`0` when idle or disabled).
@@ -31,6 +31,15 @@ pub fn set_tracing_mask(active: bool) {
         HOT_HOOK_MASK.fetch_or(MASK_TRACING, Ordering::Relaxed);
     } else {
         HOT_HOOK_MASK.fetch_and(!MASK_TRACING, Ordering::Relaxed);
+    }
+}
+
+/// Set once at launch. It does not activate any tracer work.
+pub fn set_proof_mask() {
+    HOT_HOOK_MASK.fetch_or(MASK_PROOF_ACTIVE, Ordering::SeqCst);
+    // A panic on another thread may have cleared the mask in between.
+    if SESSION_PANICKED.load(Ordering::SeqCst) {
+        HOT_HOOK_MASK.store(0, Ordering::SeqCst);
     }
 }
 
@@ -62,7 +71,7 @@ pub fn hook_name_of<F>() -> &'static str {
 fn report_hook_panic(hook: &str, log: impl FnOnce(&str)) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         log(&format!(
-            "internal panic in {hook}; frame tracing is off until restart"
+            "internal panic in {hook}; frame tracing and proof passes are off until restart"
         ));
     }));
 }
@@ -330,7 +339,7 @@ mod platform {
     };
     use crate::trace_writer;
     use crate::tracer::real_gl::{ProxyGlObjects, RealGlBackend};
-    use crate::tracer::{CoverageReport, EventKind, FrameTracer, PresentScope};
+    use crate::tracer::{CoverageReport, EventKind, FrameTracer, GlProbeBackend, PresentScope};
 
     const GL_VENDOR: u32 = 0x1F00;
     const GL_RENDERER: u32 = 0x1F01;
@@ -400,7 +409,7 @@ mod platform {
     }
 
     /// Resolves the calling thread's active `(hglrc, hwnd)` pair.
-    fn current_present_scope() -> Option<PresentScope> {
+    pub fn current_present_scope() -> Option<PresentScope> {
         let hglrc = gl_dispatch::real_current_hglrc();
         if hglrc == 0 {
             return None;
@@ -424,7 +433,7 @@ mod platform {
     /// Never acquires `LastErrorGuard` on the warm idle fast path.
     #[inline]
     fn run_active_trace<F: FnOnce(&mut FrameTracer)>(f: F) {
-        if hot_hook_mask() == 0 {
+        if hot_hook_mask() & MASK_TRACING == 0 {
             return;
         }
         let _err = LastErrorGuard::capture();
@@ -445,7 +454,7 @@ mod platform {
 
     #[inline]
     fn run_active_trace_with_gl<F: FnOnce(&mut FrameTracer, &mut RealGlBackend<'_>)>(f: F) {
-        if hot_hook_mask() == 0 {
+        if hot_hook_mask() & MASK_TRACING == 0 {
             return;
         }
         let _err = LastErrorGuard::capture();
@@ -471,6 +480,23 @@ mod platform {
         }));
         if res.is_err() {
             disable_after_panic(hook_name_of::<F>());
+        }
+    }
+
+    /// A conditional rendering call reached the host's current context.
+    pub fn note_conditional_render() {
+        let Some((_, table)) = gl_dispatch::current_table(gl_dispatch::real_current_hglrc) else {
+            return;
+        };
+        let Ok(mut objs) = table.proxy_objects.lock() else {
+            return;
+        };
+        let mut backend = RealGlBackend {
+            objects: &mut objs,
+            conditional_render_active: &table.conditional_render_active,
+        };
+        if backend.is_compiling_display_list() {
+            crate::proof::conditional_render_was_compiled();
         }
     }
 
@@ -560,7 +586,7 @@ mod platform {
     /// Samples `BeforePresent` before the host swaps double buffers so the
     /// backbuffer contents are still valid when read.
     unsafe fn prepare_present_sample(hdc: HDC) {
-        if hot_hook_mask() == 0 {
+        if hot_hook_mask() & MASK_TRACING == 0 {
             return;
         }
         let _err = LastErrorGuard::capture();
@@ -625,13 +651,22 @@ mod platform {
                     );
                 }
 
+                if hot_hook_mask() & MASK_PROOF_ACTIVE != 0 && current_hglrc != 0 {
+                    let pair = crate::proof::boundary::Pair {
+                        hglrc: current_hglrc,
+                        hwnd: WindowFromDC(hdc) as usize,
+                    };
+                    let summary = should_log_swap_tick(frame, loaded.config.swap_log_interval);
+                    crate::proof::on_present(pair, summary);
+                }
+
                 // One-shot frame tracer trigger, finalization, and deferred timing polling.
                 // Skip ALL Win32 window, GL, and mutex work while Idle with no active work.
                 let hotkey_vk = loaded.config.trace_hotkey_vk();
                 let needs_frame_trigger = loaded.config.trace_on_frame >= 1
                     && !TRACE_ON_FRAME_DONE.load(Ordering::Relaxed);
                 let has_pending_timings = crate::tracer::pending_timings_count() > 0;
-                let tracer_needed = hot_hook_mask() != 0
+                let tracer_needed = hot_hook_mask() & MASK_TRACING != 0
                     || hotkey_vk.is_some()
                     || needs_frame_trigger
                     || has_pending_timings;
@@ -804,6 +839,7 @@ mod platform {
             if !is_enabled(&loaded.config) {
                 return raw as *const c_void;
             }
+            crate::proof::activate();
             gl_dispatch::maybe_wrap_proc(lpsz_proc, raw)
         }));
 
@@ -923,6 +959,9 @@ mod platform {
             |table| {
                 let _incoming = LastErrorGuard::capture();
                 let res = catch_unwind(AssertUnwindSafe(|| {
+                    if let Ok(mut pass) = table.pass.lock() {
+                        pass.delete_objects();
+                    }
                     if let Ok(mut objs) = table.proxy_objects.lock() {
                         let objs_ref: &mut ProxyGlObjects = &mut objs;
                         let drained = objs_ref.delete_all_current();
@@ -973,6 +1012,7 @@ mod platform {
                     if let Ok(mut guard) = tracker().lock() {
                         guard.evict(id);
                     }
+                    crate::proof::on_context_deleted(id);
                     if let Some(m) = FRAME_TRACER.get() {
                         if let Ok(mut t) = m.lock() {
                             if t.on_context_deleted(id) {
@@ -1347,7 +1387,7 @@ mod tests {
         report_hook_panic("wglSwapBuffers", |text| line = text.to_owned());
         assert_eq!(
             line,
-            "internal panic in wglSwapBuffers; frame tracing is off until restart"
+            "internal panic in wglSwapBuffers; frame tracing and proof passes are off until restart"
         );
     }
 

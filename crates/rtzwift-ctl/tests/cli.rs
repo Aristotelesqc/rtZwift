@@ -131,6 +131,8 @@ fn the_shipped_file_is_valid() {
                 "swap_log_interval": 600,
                 "trace_hotkey": "",
                 "trace_on_frame": 0,
+                "proof_pass": "off",
+                "boundary": "none",
             },
         })
     );
@@ -499,6 +501,8 @@ fn doctor_describes_a_working_installation() {
                     "swap_log_interval": 600,
                     "trace_hotkey": "",
                     "trace_on_frame": 0,
+                    "proof_pass": "off",
+                    "boundary": "none",
                 },
             },
             "problems": [],
