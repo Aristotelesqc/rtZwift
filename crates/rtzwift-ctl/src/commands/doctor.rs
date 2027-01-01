@@ -19,6 +19,8 @@ const PROXY: &str = "opengl32.dll";
 const PROXY_AS_BUILT: &str = "rtzwift.dll";
 const CONFIG: &str = "config.toml";
 
+const UNREADABLE: &str = "could not be read";
+
 /// What was learned about one file.
 enum Found<T> {
     Absent,
@@ -73,7 +75,8 @@ pub fn run(output: &Output, dir: &Path) -> Exit {
         "command": COMMAND,
         "status": status,
         "host": installation.host_json(),
-        "proxy": installation.proxy_json(),
+        "proxy": dll_json(&installation.proxy),
+        "unrenamed_dll": dll_json(&installation.unrenamed),
         "config": installation.config_json(),
         "problems": problems
             .iter()
@@ -95,9 +98,9 @@ pub fn run(output: &Output, dir: &Path) -> Exit {
 struct Installation {
     host: Found<()>,
     proxy: Found<Dll>,
+    /// The DLL under the name it was built as, which Zwift does not load.
+    unrenamed: Found<Dll>,
     config: Found<Checked>,
-    /// rtZwift's DLL is there under the name it was built as.
-    not_renamed: bool,
 }
 
 struct Problem {
@@ -137,22 +140,25 @@ impl NextLaunch {
 impl Installation {
     fn read(dir: &Path) -> Self {
         let identified = |name| Found::new(fs::read(dir.join(name)).map(|file| identify(&file)));
-        let proxy = identified(PROXY);
-        let not_renamed = matches!(proxy, Found::Absent)
-            && matches!(
-                identified(PROXY_AS_BUILT),
-                Found::Present(Dll::RtZwift { .. })
-            );
+        // A directory of that name is not Zwift.
+        let host = match Found::new(fs::metadata(dir.join(HOST))) {
+            Found::Present(metadata) if metadata.is_file() => Found::Present(()),
+            Found::Present(_) | Found::Absent => Found::Absent,
+            Found::Unknown => Found::Unknown,
+        };
         Self {
-            host: Found::new(fs::metadata(dir.join(HOST)).map(|_| ())),
-            proxy,
+            host,
+            proxy: identified(PROXY),
+            unrenamed: identified(PROXY_AS_BUILT),
             config: Found::new(fs::read(dir.join(CONFIG)).map(|file| Checked::new(&file))),
-            not_renamed,
         }
     }
 
     fn is_partly_unknown(&self) -> bool {
-        self.host.is_unknown() || self.proxy.is_unknown() || self.config.is_unknown()
+        self.host.is_unknown()
+            || self.proxy.is_unknown()
+            || self.unrenamed.is_unknown()
+            || self.config.is_unknown()
     }
 
     fn problems(&self) -> Vec<Problem> {
@@ -173,7 +179,11 @@ impl Installation {
                 "damaged-dll",
                 "opengl32.dll is damaged or incomplete. Zwift may not start with it.",
             ),
-            Found::Absent if self.not_renamed => add(
+            Found::Present(Dll::Not64Bit) => add(
+                "wrong-architecture",
+                "opengl32.dll is not a 64-bit DLL, so Zwift cannot load it.",
+            ),
+            Found::Absent if matches!(self.unrenamed, Found::Present(Dll::RtZwift { .. })) => add(
                 "dll-not-renamed",
                 "rtzwift.dll is here under its build name. Zwift loads it only as opengl32.dll.",
             ),
@@ -204,6 +214,7 @@ impl Installation {
             Found::Absent => return Ok(NextLaunch::Stock),
             Found::Present(Dll::Other) => return Ok(NextLaunch::OtherDll),
             Found::Present(Dll::Damaged) => return Err("opengl32.dll is damaged"),
+            Found::Present(Dll::Not64Bit) => return Err("opengl32.dll is not a 64-bit DLL"),
             Found::Unknown => return Err("opengl32.dll could not be read"),
             Found::Present(Dll::RtZwift { .. }) => {}
         }
@@ -222,22 +233,6 @@ impl Installation {
         }
     }
 
-    fn proxy_json(&self) -> Value {
-        match &self.proxy {
-            Found::Absent => json!({ "status": "absent" }),
-            Found::Present(Dll::Other) => json!({ "status": "other" }),
-            Found::Present(Dll::Damaged) => json!({ "status": "damaged" }),
-            Found::Present(Dll::RtZwift { revision }) => {
-                let mut entry = json!({ "status": "rtzwift", "revision": revision });
-                if revision.is_none() {
-                    entry["revision_unknown_because"] = json!("the DLL does not say it");
-                }
-                entry
-            }
-            Found::Unknown => unknown(),
-        }
-    }
-
     fn config_json(&self) -> Value {
         match &self.config {
             Found::Absent => json!({ "status": "absent" }),
@@ -247,28 +242,21 @@ impl Installation {
     }
 
     fn describe(&self, next: &Result<NextLaunch, &str>, problems: &[Problem]) -> String {
-        const UNREADABLE: &str = "could not be read";
         let host = match self.host {
             Found::Absent => "not here",
             Found::Present(()) => "found",
             Found::Unknown => UNREADABLE,
         };
-        let proxy = match &self.proxy {
-            Found::Absent => "not here".to_owned(),
-            Found::Present(Dll::Other) => "another program's".to_owned(),
-            Found::Present(Dll::Damaged) => "damaged".to_owned(),
-            Found::Present(Dll::RtZwift { revision }) => format!(
-                "rtZwift, revision {}",
-                revision.as_deref().unwrap_or("unknown")
-            ),
-            Found::Unknown => UNREADABLE.to_owned(),
-        };
+        let proxy = describe_dll(&self.proxy);
         let config = match &self.config {
             Found::Absent => "not here".to_owned(),
             Found::Present(checked) => checked.count(),
             Found::Unknown => UNREADABLE.to_owned(),
         };
         let mut text = format!("{HOST}: {host}\n{PROXY}: {proxy}\n{CONFIG}: {config}\n");
+        if !matches!(self.unrenamed, Found::Absent) {
+            let _ = writeln!(text, "{PROXY_AS_BUILT}: {}", describe_dll(&self.unrenamed));
+        }
 
         if !problems.is_empty() {
             text.push_str("\nProblems:\n");
@@ -295,4 +283,35 @@ impl Installation {
 
 fn unknown() -> Value {
     json!({ "status": "unknown", "unknown_because": "unreadable" })
+}
+
+fn dll_json(dll: &Found<Dll>) -> Value {
+    match dll {
+        Found::Absent => json!({ "status": "absent" }),
+        Found::Present(Dll::Other) => json!({ "status": "other" }),
+        Found::Present(Dll::Not64Bit) => json!({ "status": "not-64-bit" }),
+        Found::Present(Dll::Damaged) => json!({ "status": "damaged" }),
+        Found::Present(Dll::RtZwift { revision }) => {
+            let mut entry = json!({ "status": "rtzwift", "revision": revision });
+            if revision.is_none() {
+                entry["revision_unknown_because"] = json!("the DLL does not say it");
+            }
+            entry
+        }
+        Found::Unknown => unknown(),
+    }
+}
+
+fn describe_dll(dll: &Found<Dll>) -> String {
+    match dll {
+        Found::Absent => "not here".to_owned(),
+        Found::Present(Dll::Other) => "another program's".to_owned(),
+        Found::Present(Dll::Not64Bit) => "not a 64-bit DLL".to_owned(),
+        Found::Present(Dll::Damaged) => "damaged".to_owned(),
+        Found::Present(Dll::RtZwift { revision }) => format!(
+            "rtZwift, revision {}",
+            revision.as_deref().unwrap_or("unknown")
+        ),
+        Found::Unknown => UNREADABLE.to_owned(),
+    }
 }

@@ -489,6 +489,7 @@ fn doctor_describes_a_working_installation() {
             "next_launch": "rtzwift-on",
             "host": { "status": "present" },
             "proxy": { "status": "rtzwift", "revision": "0123456789ab-dirty" },
+            "unrenamed_dll": { "status": "absent" },
             "config": {
                 "status": "valid",
                 "problems": [],
@@ -721,6 +722,53 @@ fn doctor_survives_a_dll_with_wrong_positions() {
         let dir = zwift("doctor-positions", &[("opengl32.dll", &bad)]);
         assert_eq!(doctor(&dir).code, 2, "byte {at:#x}");
     }
+}
+
+/// Windows refuses to load such a DLL in Zwift, whoever made it.
+#[test]
+fn doctor_reports_a_dll_that_is_not_64_bit() {
+    let mut x86 = rtzwift_dll();
+    x86[0x44..0x46].copy_from_slice(&0x14Cu16.to_le_bytes());
+    let dir = zwift("doctor-x86", &[("opengl32.dll", &x86)]);
+    let (code, report) = doctor_json(&dir);
+    assert_eq!(code, 2);
+    assert_eq!(kinds(&report), ["wrong-architecture"]);
+    assert_eq!(report["next_launch"], Value::Null);
+}
+
+#[test]
+fn doctor_returns_6_when_the_dll_under_its_build_name_is_unreadable() {
+    let dir = zwift("doctor-unreadable-built", &[]);
+    fs::create_dir(dir.join("rtzwift.dll")).expect("create");
+    let text = doctor(&dir);
+    assert_eq!(text.code, 6);
+    assert!(text.stdout.contains("rtzwift.dll"), "{}", text.stdout);
+    let (code, report) = doctor_json(&dir);
+    assert_eq!(code, 6);
+    assert_eq!(report["next_launch"], "stock");
+    assert_eq!(report["unrenamed_dll"]["status"], "unknown");
+}
+
+#[test]
+fn doctor_does_not_take_a_directory_for_zwift() {
+    let dir = directory("doctor-host-directory");
+    fs::create_dir(dir.join("ZwiftApp.exe")).expect("create");
+    let (code, report) = doctor_json(&dir);
+    assert_eq!(code, 2);
+    assert_eq!(kinds(&report), ["host-missing"]);
+}
+
+/// Each false start must cost a fixed time, or a small file could take hours.
+#[test]
+fn doctor_is_quick_on_a_dll_full_of_false_build_marks() {
+    let data = "rtZwift v (".repeat(400_000);
+    let dir = zwift(
+        "doctor-marks",
+        &[("opengl32.dll", &dll("rtzwift.dll", &data))],
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(doctor(&dir).code, 2);
+    assert!(start.elapsed().as_secs() < 20);
 }
 
 #[cfg(windows)]

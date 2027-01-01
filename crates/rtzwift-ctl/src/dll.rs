@@ -11,6 +11,9 @@ const BUILD_MARK: &[u8] = b"rtZwift v";
 const MACHINE_X64: u16 = 0x8664;
 const PE32_PLUS: u16 = 0x20B;
 const SECTION_HEADER_LEN: usize = 40;
+/// Longest text looked at after a build mark: a version, a full Git hash and
+/// `-dirty` fit. A limit keeps a file full of false marks quick to read.
+const BUILD_TEXT_LEN: usize = 80;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dll {
@@ -20,6 +23,8 @@ pub enum Dll {
     },
     /// A DLL, but not rtZwift's.
     Other,
+    /// For another kind of processor. The 64-bit Zwift cannot load it.
+    Not64Bit,
     /// Not a DLL, or only a part of one.
     Damaged,
 }
@@ -28,6 +33,9 @@ pub fn identify(file: &[u8]) -> Dll {
     let Some(headers) = Headers::read(file) else {
         return Dll::Damaged;
     };
+    if !headers.is_64_bit {
+        return Dll::Not64Bit;
+    }
     if headers.built_as(file).is_some_and(|name| name == BUILT_AS) {
         Dll::RtZwift {
             revision: revision(file),
@@ -38,6 +46,7 @@ pub fn identify(file: &[u8]) -> Dll {
 }
 
 struct Headers {
+    is_64_bit: bool,
     /// `None` unless this is a 64-bit DLL with a list of exports.
     export_directory: Option<u32>,
     sections: Vec<Section>,
@@ -66,7 +75,8 @@ impl Headers {
         let optional = pe.checked_add(24)?;
         let magic = u16_at(file, optional)?;
 
-        let export_directory = (machine == MACHINE_X64 && magic == PE32_PLUS)
+        let is_64_bit = machine == MACHINE_X64 && magic == PE32_PLUS;
+        let export_directory = is_64_bit
             .then(|| u32_at(file, optional + 112))
             .flatten()
             .filter(|address| *address != 0);
@@ -85,6 +95,7 @@ impl Headers {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            is_64_bit,
             export_directory,
             sections,
         })
@@ -114,6 +125,7 @@ fn revision(file: &[u8]) -> Option<String> {
         .filter(|(_, window)| *window == BUILD_MARK)
         .find_map(|(at, _)| {
             let rest = &file[at + BUILD_MARK.len()..];
+            let rest = &rest[..rest.len().min(BUILD_TEXT_LEN)];
             let version_len = rest
                 .iter()
                 .take_while(|b| b.is_ascii_digit() || **b == b'.')
