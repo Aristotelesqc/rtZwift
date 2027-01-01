@@ -67,6 +67,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release -p rtzwift
+cargo build --release -p rtzwift-ctl
 ```
 
 On Linux, run Clippy for the Windows target. Without `--target`, it fails on code that only the Windows build uses:

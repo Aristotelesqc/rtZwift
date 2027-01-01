@@ -211,18 +211,42 @@ mod tests {
     }
 
     #[test]
-    fn every_setting_is_wired_to_the_configuration() {
+    fn every_setting_changes_its_own_field_and_no_other() {
         for setting in SETTINGS {
             let other = match setting.kind {
-                Kind::Bool => "true".to_owned(),
-                Kind::Integer { max, .. } => max.to_string(),
-                Kind::Choice(names) => format!("\"{}\"", names[0]),
-                Kind::Hotkey => "\"F8\"".to_owned(),
+                Kind::Bool => SettingValue::Bool(true),
+                Kind::Integer { max, .. } => SettingValue::Integer(max),
+                Kind::Choice(names) => SettingValue::Text(names[0]),
+                Kind::Hotkey => SettingValue::Text("F8"),
             };
-            let parsed = parse(&file_with(setting, &other));
+            assert_ne!(other, setting.default, "{}", setting.key);
+            let parsed = parse(&file_with(setting, &to_toml(other)));
             assert_eq!(parsed.problems, [], "{}", setting.key);
-            assert_ne!(parsed.config, Config::default(), "{}", setting.key);
+            for s in SETTINGS {
+                let expected = if s.key == setting.key {
+                    other
+                } else {
+                    s.default
+                };
+                assert_eq!(
+                    parsed.config.get(s.key),
+                    Some(expected),
+                    "{} after changing {}",
+                    s.key,
+                    setting.key
+                );
+            }
         }
+    }
+
+    /// The TOML library reads an enum from a one-entry table too. The proxy has
+    /// always accepted that, so the startup file still does. Commands that take
+    /// a value must accept the declared names only.
+    #[test]
+    fn a_log_level_written_as_a_table_is_accepted_for_compatibility() {
+        let parsed = parse("enabled = true\nlog_level = { debug = {} }\n");
+        assert_eq!(parsed.problems, []);
+        assert_eq!(parsed.config.log_level, LogLevel::Debug);
     }
 
     #[test]
