@@ -9,6 +9,6 @@ mod settings;
 
 pub use parse::{parse, Parsed, Problem, ProblemKind};
 pub use settings::{
-    parse_trace_hotkey, ApplyMode, Config, InvalidHotkey, Kind, LogLevel, Setting, SettingValue,
-    SETTINGS,
+    parse_trace_hotkey, ApplyMode, Config, InvalidHotkey, InvalidValue, Kind, LogLevel, Setting,
+    SettingValue, SETTINGS,
 };

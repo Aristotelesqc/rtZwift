@@ -26,6 +26,12 @@ impl LogLevel {
             Self::Debug => "debug",
         }
     }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Off, Self::Error, Self::Warn, Self::Info, Self::Debug]
+            .into_iter()
+            .find(|level| level.name() == name)
+    }
 }
 
 impl fmt::Display for LogLevel {
@@ -76,6 +82,11 @@ pub fn parse_trace_hotkey(raw: &str) -> Result<Option<u16>, InvalidHotkey> {
     }
 }
 
+/// Error returned when a setting does not accept a value. It never repeats the
+/// value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidValue;
+
 /// Runtime proxy configuration loaded from `config.toml` beside the DLL.
 ///
 /// Defaults fail closed (`enabled: false`). The file is read once at startup, so
@@ -98,7 +109,7 @@ pub struct Config {
     /// frame `N` through swap `N`).
     pub trace_on_frame: u64,
     /// Pre-parsed Windows virtual-key code cached from `trace_hotkey`.
-    /// Only the parser sets it; other crates read [`Config::trace_hotkey_vk`].
+    /// Only [`Config::set`] sets it; other crates read [`Config::trace_hotkey_vk`].
     pub(crate) trace_hotkey_vk_cached: Option<u16>,
 }
 
@@ -143,6 +154,31 @@ impl Config {
             _ => return None,
         })
     }
+
+    /// Gives `setting` a new value. An invalid one changes nothing.
+    ///
+    /// This is the only place that judges a value, for the startup file and for
+    /// any command that changes a setting.
+    pub fn set(&mut self, setting: &Setting, value: SettingValue<'_>) -> Result<(), InvalidValue> {
+        if !setting.kind.accepts(value) {
+            return Err(InvalidValue);
+        }
+        match (setting.key, value) {
+            ("enabled", SettingValue::Bool(b)) => self.enabled = b,
+            ("log_level", SettingValue::Text(name)) => {
+                self.log_level = LogLevel::from_name(name).ok_or(InvalidValue)?;
+            }
+            ("swap_log_interval", SettingValue::Integer(n)) => self.swap_log_interval = n,
+            ("trace_hotkey", SettingValue::Text(name)) => {
+                let vk = parse_trace_hotkey(name).map_err(|InvalidHotkey| InvalidValue)?;
+                self.trace_hotkey = vk.map(|_| name.trim().to_owned()).unwrap_or_default();
+                self.trace_hotkey_vk_cached = vk;
+            }
+            ("trace_on_frame", SettingValue::Integer(n)) => self.trace_on_frame = n,
+            _ => return Err(InvalidValue),
+        }
+        Ok(())
+    }
 }
 
 /// When a changed setting takes effect. This is the contract of ADR 0004 §2.
@@ -170,6 +206,19 @@ pub enum Kind {
     Choice(&'static [&'static str]),
     /// A key name accepted by [`parse_trace_hotkey`].
     Hotkey,
+}
+
+impl Kind {
+    /// Whether `value` has this type and is within its bounds.
+    pub fn accepts(self, value: SettingValue<'_>) -> bool {
+        match (self, value) {
+            (Self::Bool, SettingValue::Bool(_)) => true,
+            (Self::Integer { min, max }, SettingValue::Integer(n)) => (min..=max).contains(&n),
+            (Self::Choice(names), SettingValue::Text(name)) => names.contains(&name),
+            (Self::Hotkey, SettingValue::Text(name)) => parse_trace_hotkey(name).is_ok(),
+            _ => false,
+        }
+    }
 }
 
 /// A value, in the form it has in `config.toml`.
@@ -259,5 +308,70 @@ mod tests {
             assert_eq!(config.get(setting.key), Some(setting.default));
         }
         assert_eq!(config.get("no_such_setting"), None);
+    }
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect("a setting")
+    }
+
+    #[test]
+    fn set_enforces_the_declared_kind_and_keeps_the_old_value_on_refusal() {
+        for (key, good, bad) in [
+            (
+                "enabled",
+                SettingValue::Bool(true),
+                SettingValue::Text("true"),
+            ),
+            (
+                "log_level",
+                SettingValue::Text("debug"),
+                SettingValue::Text("DEBUG"),
+            ),
+            (
+                "swap_log_interval",
+                SettingValue::Integer(5),
+                SettingValue::Integer(u64::MAX),
+            ),
+            (
+                "trace_hotkey",
+                SettingValue::Text("F8"),
+                SettingValue::Text("F99"),
+            ),
+            (
+                "trace_on_frame",
+                SettingValue::Integer(3),
+                SettingValue::Bool(true),
+            ),
+        ] {
+            let mut config = Config::default();
+            assert_eq!(config.set(setting(key), good), Ok(()), "{key}");
+            assert_eq!(config.get(key), Some(good));
+            let before = config.clone();
+            assert_eq!(config.set(setting(key), bad), Err(InvalidValue), "{key}");
+            assert_eq!(config, before, "{key}");
+        }
+    }
+
+    #[test]
+    fn set_keeps_the_key_code_in_step_with_the_key_name() {
+        let mut config = Config::default();
+        let hotkey = setting("trace_hotkey");
+        config.set(hotkey, SettingValue::Text(" f8 ")).unwrap();
+        assert_eq!(
+            (config.trace_hotkey.as_str(), config.trace_hotkey_vk()),
+            ("f8", Some(0x77))
+        );
+        config.set(hotkey, SettingValue::Text("none")).unwrap();
+        assert_eq!(
+            (config.trace_hotkey.as_str(), config.trace_hotkey_vk()),
+            ("", None)
+        );
+    }
+
+    #[test]
+    fn declared_integer_bounds_are_enforced() {
+        let kind = Kind::Integer { min: 2, max: 4 };
+        let read = [1, 2, 4, 5].map(|n| kind.accepts(SettingValue::Integer(n)));
+        assert_eq!(read, [false, true, true, false]);
     }
 }
