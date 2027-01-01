@@ -5,7 +5,7 @@ use std::ops::Range;
 use toml::Value;
 use toml_edit::ImDocument;
 
-use crate::{parse_trace_hotkey, Config, Kind, Setting, SETTINGS};
+use crate::{Config, LogLevel, Setting, SettingValue, SETTINGS};
 
 /// What is wrong with one part of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,45 +131,29 @@ fn shift(span: Range<usize>, offset: usize) -> Range<usize> {
 /// Stores a valid value and returns `true`. Leaves the default and returns
 /// `false` for an invalid one.
 fn apply(config: &mut Config, setting: &Setting, value: &Value) -> bool {
-    match setting.key {
-        "enabled" => store(&mut config.enabled, value.as_bool()),
-        "log_level" => store(&mut config.log_level, value.clone().try_into().ok()),
-        "swap_log_interval" => store(&mut config.swap_log_interval, count(setting.kind, value)),
-        "trace_hotkey" => {
-            let Some((raw, Ok(vk))) = value.as_str().map(|raw| (raw, parse_trace_hotkey(raw)))
-            else {
-                return false;
-            };
-            config.trace_hotkey = vk.map(|_| raw.trim().to_owned()).unwrap_or_default();
-            config.trace_hotkey_vk_cached = vk;
-            true
+    read(setting, value).is_some_and(|value| config.set(setting, value).is_ok())
+}
+
+/// The value that `setting` is given in the file, or `None` if no setting could
+/// have it. [`Config::set`] judges the rest.
+fn read<'a>(setting: &Setting, value: &'a Value) -> Option<SettingValue<'a>> {
+    Some(match value {
+        Value::Boolean(b) => SettingValue::Bool(*b),
+        Value::Integer(n) => SettingValue::Integer(u64::try_from(*n).ok()?),
+        Value::String(s) => SettingValue::Text(s),
+        // The file only: see the test about compatibility.
+        Value::Table(_) if setting.key == "log_level" => {
+            let level: LogLevel = value.clone().try_into().ok()?;
+            SettingValue::Text(level.name())
         }
-        "trace_on_frame" => store(&mut config.trace_on_frame, count(setting.kind, value)),
-        _ => false,
-    }
-}
-
-fn store<T>(slot: &mut T, value: Option<T>) -> bool {
-    let valid = value.is_some();
-    if let Some(value) = value {
-        *slot = value;
-    }
-    valid
-}
-
-/// Reads a whole number within the bounds declared by `kind`.
-fn count(kind: Kind, value: &Value) -> Option<u64> {
-    let Kind::Integer { min, max } = kind else {
-        return None;
-    };
-    let n = u64::try_from(value.as_integer()?).ok()?;
-    (min..=max).contains(&n).then_some(n)
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LogLevel, SettingValue};
+    use crate::Kind;
 
     const SHIPPED_CONFIG: &str = include_str!("../../../config.toml");
 
@@ -267,13 +251,6 @@ mod tests {
             assert_eq!(slice(&text, problem), invalid);
             assert_eq!(parsed.config, Config::default(), "{}", setting.key);
         }
-    }
-
-    #[test]
-    fn declared_integer_bounds_are_enforced() {
-        let kind = Kind::Integer { min: 2, max: 4 };
-        let read = [1, 2, 4, 5].map(|n| count(kind, &Value::Integer(n)));
-        assert_eq!(read, [None, Some(2), Some(4), None]);
     }
 
     #[test]
