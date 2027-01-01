@@ -131,7 +131,14 @@ static VENDOR_STATES: [VendorState; 15] = [
         is_active: |gl, value| gl.is_enabled_at(value, 0),
     },
     vendor_switch("GL_NV_representative_fragment_test", 0x937F),
-    vendor_switch("GL_NV_clip_space_w_scaling", 0x937C),
+    VendorState {
+        extension: "GL_NV_clip_space_w_scaling",
+        value: 0x937C, // GL_VIEWPORT_POSITION_W_SCALE_NV
+        // NVIDIA's driver 621.40 answers glIsEnabled with GL_INVALID_ENUM, which
+        // the host would find. Coefficients of 0, the initial values, have no
+        // effect even where the scaling is on.
+        is_active: |gl, _| gl.w_scale0() != [0.0; 2],
+    },
 ];
 
 /// Queries whose result a draw changes, and the streams they have.
@@ -751,6 +758,7 @@ mod tests {
 
             gl.answer("enabled", state.value, 0, 1);
             gl.set_int(state.value, 0x7777);
+            gl.answer("w_scale", 0, 0, 0.5f32.to_bits() as i32);
             assert_eq!(
                 reason(&gl),
                 Some(Reason::VendorState),
@@ -765,6 +773,27 @@ mod tests {
             gl.answer("enabled", state.value, 0, 1);
         }
         assert_eq!(reason(&gl), None, "no such extension");
+    }
+
+    /// Whether scaling is on cannot be asked, so it does not matter.
+    #[test]
+    fn w_scaling_is_refused_unless_both_coefficients_are_zero() {
+        for (x, y, accepted) in [
+            (0.0, 0.0, true),
+            (-0.0, 0.0, true),
+            (0.25, 0.0, false),
+            (0.0, -0.25, false),
+            (f32::NAN, 0.0, false),
+            (0.0, f32::NAN, false),
+        ] {
+            let gl = good();
+            gl.add_extension("GL_NV_clip_space_w_scaling");
+            gl.answer("w_scale", 0, 0, x.to_bits() as i32);
+            gl.answer("w_scale", 0, 1, y.to_bits() as i32);
+            let expected = (!accepted).then_some(Reason::VendorState);
+            assert_eq!(reason(&gl), expected, "{x} {y}");
+            assert_eq!(gl.errors(), 0);
+        }
     }
 
     #[test]

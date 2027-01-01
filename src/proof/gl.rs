@@ -123,6 +123,9 @@ pub trait Gl {
     fn set_enabled_at(&self, capability: u32, index: u32, on: bool);
 
     fn viewport0(&self) -> [f32; 4];
+    /// The `GL_NV_clip_space_w_scaling` coefficients of viewport 0. Only with
+    /// that extension.
+    fn w_scale0(&self) -> [f32; 2];
     fn set_viewport0(&self, viewport: [f32; 4]);
     fn color_mask0(&self) -> [bool; 4];
     fn set_color_mask0(&self, mask: [bool; 4]);
@@ -538,6 +541,16 @@ impl Gl for RealGl {
         let mut viewport = [0.0; 4];
         unsafe { (self.f.get_float_at)(VIEWPORT, 0, viewport.as_mut_ptr()) };
         viewport
+    }
+
+    fn w_scale0(&self) -> [f32; 2] {
+        // GL_VIEWPORT_POSITION_W_SCALE_X_COEFF_NV, then _Y_COEFF_NV. NaN stays
+        // if the driver refuses, and is not 0.
+        [0x937D, 0x937E].map(|name| {
+            let mut value = f32::NAN;
+            unsafe { (self.f.get_float_at)(name, 0, &mut value) };
+            value
+        })
     }
 
     fn set_viewport0(&self, [x, y, width, height]: [f32; 4]) {

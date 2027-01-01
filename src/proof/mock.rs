@@ -237,6 +237,11 @@ impl Gl for MockGl {
         [0, 1, 2, 3].map(|i| f32::from_bits(self.get(("viewport", 0, i)) as u32))
     }
 
+    fn w_scale0(&self) -> [f32; 2] {
+        assert!(self.has_extension("GL_NV_clip_space_w_scaling"));
+        [0, 1].map(|i| f32::from_bits(self.get(("w_scale", 0, i)) as u32))
+    }
+
     fn set_viewport0(&self, viewport: [f32; 4]) {
         for (i, value) in (1..).zip(&viewport[1..]) {
             self.put(("viewport", 0, i), value.to_bits().into());

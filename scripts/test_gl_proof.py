@@ -1154,6 +1154,25 @@ def scene_skip_no_unit(h: ProofHost) -> None:
     skipped_once(h, "no-free-texture-unit", h.image(), lambda: bind(sampler), lambda: bind(0))
 
 
+def scene_skip_w_scaling(h: ProofHost) -> None:
+    """Not 0, so the pass could be distorted. Scaling stays off: NVIDIA's driver
+    does not let the proxy ask whether it is on."""
+    address = h.wglGetProcAddress(b"glViewportPositionWScaleNV")
+    if not address:
+        raise RuntimeError("the driver has the extension but not its function")
+    scale = c.WINFUNCTYPE(None, UINT, FLOAT, FLOAT)(address)
+
+    def coefficients() -> list[float]:
+        return [h.indexed(h.glGetFloati_v, FLOAT, enum, 0, 1)[0] for enum in (0x937D, 0x937E)]
+
+    def end() -> None:
+        if coefficients() != [0.25, -0.5]:
+            h.problems.append(f"the W scaling of the host became {coefficients()}")
+        scale(0, 0.0, 0.0)
+
+    skipped_once(h, "vendor-state", h.image(), lambda: scale(0, 0.25, -0.5), end)
+
+
 SUBROUTINES = """#version 450 core
 subroutine vec4 Choice();
 layout(index = 0) subroutine(Choice) vec4 red() { return vec4(1, 0, 0, 1); }
@@ -1329,6 +1348,8 @@ def scene_replaced_context(h: ProofHost) -> None:
 class Case(base.Case):
     modes: tuple[str, ...] = ("stock", "tint")
     argument: str = ""
+    # Of one vendor. --require-all accepts that another driver does not have it.
+    needs_extension: str | None = None
 
 
 ALL_PASSES = ("stock", "off", "identity", "tint")
@@ -1347,6 +1368,7 @@ def skip_cases() -> list[Case]:
         "unlinked-program": {},
         "subroutines": {},
         "subroutines-in-pipeline": {"scene": "subroutines", "argument": "pipeline"},
+        "w-scaling": {"needs_extension": "GL_NV_clip_space_w_scaling"},
         "two-images": {},
         "incomplete": {},
         "deleted-image": {},
@@ -1469,6 +1491,10 @@ def child_main(argv: list[str]) -> int:
     try:
         host = ProofHost(dll, case, mode)
         host.log_must_hold = []
+        if case.needs_extension:
+            names = {host.glGetStringi(0x1F03, i).decode() for i in range(host.ints(0x821D)[0])}
+            if case.needs_extension not in names:
+                raise base.Unavailable(f"the driver has no {case.needs_extension}")
         result.update(version=host.version_text, renderer=host.renderer)
         globals()[f"scene_{case.scene}"](host)
         host.note_errors("end")
@@ -1625,7 +1651,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--case", action="append", choices=[case.name for case in CASES], help="run only this case")
     parser.add_argument("--expected-sha", help="build revision that rtzwift.log must name")
     parser.add_argument("--expect-renderer", help="fail unless GL_RENDERER contains this text")
-    parser.add_argument("--require-all", action="store_true", help="treat unavailable cases as failures")
+    parser.add_argument("--require-all", action="store_true", help="treat unavailable cases as failures, except those of one vendor's extension")
     parser.add_argument("--negative-controls", action="store_true", help="only break the guard of a guard-faults DLL")
     parser.add_argument("--json", type=pathlib.Path, metavar="FILE", help="also write a machine-readable report")
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="parallel child processes")
@@ -1672,8 +1698,10 @@ def main(argv: list[str]) -> int:
     problems = []
     if args.expect_renderer and not (renderers and all(args.expect_renderer in name for name in renderers)):
         problems.append(f"expected renderer {args.expect_renderer!r}, got {renderers}")
-    if args.require_all and counts["unavailable"]:
-        problems.append(f"{counts['unavailable']} case(s) could not run")
+    optional = {case.name for case in CASES if case.needs_extension}
+    missing = [r["case"] for r in reports if r["status"] == "unavailable" and r["case"] not in optional]
+    if args.require_all and missing:
+        problems.append(f"could not run: {', '.join(missing)}")
     print("\nOpenGL: " + "; ".join(versions) + "\nRenderer: " + "; ".join(renderers))
     print(", ".join(f"{count} {status}" for status, count in counts.items() if count) or "no cases")
     for problem in problems:
