@@ -851,6 +851,8 @@ def scene_skip_window(h: ProofHost) -> None:
             h.glClearColor(x / 64, 1 - x / 64, 0.5, 1)
             h.glClear(0x4000)
         h.glDisable(0x0C11)
+        if len(set(read_bound(h))) < 20:
+            raise base.Unavailable("the pixels of the window could not be read")
         return lambda: read_bound(h)
 
     skipped_target(h, "window-framebuffer", prepare)
@@ -1295,9 +1297,9 @@ def scene_replaced_window(h: ProofHost) -> None:
     h.warm_up(image)
     h.frame(image, "drawn")
     h.show(h.new_window())
-    h.touch_window(image.framebuffer)
-    for _ in range(299):
-        h.present("present elsewhere")
+    for index in range(299):
+        h.touch_window(image.framebuffer)
+        h.present(f"present {index} elsewhere")
     h.frame(image, "other-context-or-window")
     h.warm_up(image, 7)
     h.frame(image, "drawn")

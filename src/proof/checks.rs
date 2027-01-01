@@ -458,10 +458,11 @@ fn find_texture(
         height: gl.texture_level_int(name, TEXTURE_HEIGHT),
     };
     let samples = gl.texture_level_int(name, TEXTURE_SAMPLES);
-    // Fewer stored colors than coverage samples: the copy would not match.
+    // Fewer stored colors than coverage samples: the copy would not match. The
+    // extension does not say that an ordinary texture has anything but 0.
     if samples > 0
         && context.nv_texture_samples
-        && gl.texture_level_int(name, TEXTURE_COLOR_SAMPLES_NV) != samples
+        && ![0, samples].contains(&gl.texture_level_int(name, TEXTURE_COLOR_SAMPLES_NV))
     {
         return Err(Skip {
             reason: Reason::Samples,
@@ -764,6 +765,17 @@ mod tests {
             gl.answer("enabled", state.value, 0, 1);
         }
         assert_eq!(reason(&gl), None, "no such extension");
+    }
+
+    #[test]
+    fn ordinary_multisampled_textures_pass_with_the_nvidia_extension() {
+        for color_samples in [0, 4] {
+            let gl = good();
+            gl.add_extension("GL_NV_texture_multisample");
+            gl.answer("texture_int", 40, TEXTURE_SAMPLES, 4);
+            gl.answer("texture_int", 40, TEXTURE_COLOR_SAMPLES_NV, color_samples);
+            assert_eq!(run(&gl).expect("passes").scene.samples, 4);
+        }
     }
 
     #[test]

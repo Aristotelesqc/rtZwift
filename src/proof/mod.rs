@@ -236,6 +236,10 @@ mod platform {
                 engine.count_skip(Reason::OtherPair);
                 engine.qualifier.on_skip(now());
             });
+            if let Some((_, table)) = gl_dispatch::current_table(|| pair.hglrc) {
+                let reason = Reason::OtherPair;
+                log_first(&table, Skip { reason, detail: 0 });
+            }
             return;
         }
         let decision = with_engine(|engine| engine.qualifier.on_candidate(pair, now()));
