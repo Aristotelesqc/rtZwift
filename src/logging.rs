@@ -56,27 +56,15 @@ fn is_path_delimiter(b: u8) -> bool {
 }
 
 /// Length of the user-folder name at the start of `rest`, the text that follows
-/// `<drive>:\Users\`, and whether a path separator ends it.
+/// `<drive>:\Users\`. Also used after the current profile path, where a longer
+/// name is another account (`Jane` and `Jane Doe`).
 ///
 /// Folder names may hold spaces, so a space does not end one. When no separator
 /// follows, nothing tells the name from the text after it, and the name is
 /// taken to run up to a character that Windows forbids in account names.
-fn user_folder_len(rest: &str) -> (usize, bool) {
-    let end = rest
-        .find(|c: char| c.is_control() || r#"\/"[]:;|=,+*?<>"#.contains(c))
-        .unwrap_or(rest.len());
-    (end, rest[end..].starts_with(['\\', '/']))
-}
-
-/// Bytes to mask after a match of the current profile path, when the folder is
-/// really another account whose name starts the same (`Jane` and `Jane Doe`).
-fn longer_user_folder_len(rest: &str) -> usize {
-    let (len, ended_by_separator) = user_folder_len(rest);
-    if ended_by_separator || rest.starts_with(char::is_alphanumeric) {
-        len
-    } else {
-        0
-    }
+fn user_folder_len(rest: &str) -> usize {
+    rest.find(|c: char| c.is_control() || r#"\/"[]:;|=,+*?<>"#.contains(c))
+        .unwrap_or(rest.len())
 }
 
 /// Replaces Windows `<drive>:\Users\...` (including `/` and `\\` forms) with `<USER_PATH>`.
@@ -120,7 +108,7 @@ fn scrub_windows_user_paths(input: &str) -> String {
 
                     if let Some(second_sep) = second_sep_len {
                         let name_start = next_pos + second_sep;
-                        let mut end = name_start + user_folder_len(&input[name_start..]).0;
+                        let mut end = name_start + user_folder_len(&input[name_start..]);
                         while end < bytes.len() && !is_path_delimiter(bytes[end]) {
                             end += 1;
                         }
@@ -153,10 +141,12 @@ fn replace_case_insensitive(
     if needle.is_empty() {
         return input.to_owned();
     }
-    let lower_input = input.to_lowercase();
-    let lower_needle = needle.to_lowercase();
+    let mut lower_input = input.to_lowercase();
+    let mut lower_needle = needle.to_lowercase();
     if lower_input.len() != input.len() {
-        return input.replace(needle, replacement);
+        // Offsets would not match `input`. ASCII folding never changes them.
+        lower_input = input.to_ascii_lowercase();
+        lower_needle = needle.to_ascii_lowercase();
     }
 
     let mut out = String::with_capacity(input.len());
@@ -198,13 +188,8 @@ pub fn scrub_pii(input: &str, ctx: &ScrubContext) -> String {
     profile_variants.sort_by_key(|s| std::cmp::Reverse(s.len()));
     profile_variants.dedup();
     for variant in &profile_variants {
-        out = replace_case_insensitive(
-            &out,
-            variant,
-            USER_PATH_PLACEHOLDER,
-            false,
-            longer_user_folder_len,
-        );
+        out =
+            replace_case_insensitive(&out, variant, USER_PATH_PLACEHOLDER, false, user_folder_len);
     }
 
     // 2. Scrub any remaining generic `<drive>:\Users\...` paths.
@@ -284,17 +269,35 @@ fn rotate_previous_logs(path: &Path) -> std::io::Result<()> {
 
 /// Opens `path` without losing what an earlier launch wrote there.
 fn open_log(path: &Path) -> Option<OpenedLog> {
-    let mut rename_failed = false;
-    match append_to(path, false) {
-        Ok(previous) => {
-            let is_empty = previous.metadata().is_ok_and(|m| m.len() == 0);
-            drop(previous);
-            rename_failed = !is_empty && rotate_previous_logs(path).is_err();
+    open_log_with(path, || {})
+}
+
+/// [`open_log`], with a step that tests run just before the rename.
+///
+/// On Windows, `previous` stays open until the new log exists. No other launch
+/// can open the old log for writing meanwhile, so a log in use is never moved.
+/// A launch that creates the new log first owns it, and this one then fails
+/// here and moves on to the next location.
+fn open_log_with(path: &Path, before_rename: impl FnOnce()) -> Option<OpenedLog> {
+    let previous = match append_to(path, false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return append_to(path, true).ok().map(|file| OpenedLog {
+                file,
+                rename_failed: false,
+            });
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return None,
-    }
-    append_to(path, true).ok().map(|file| OpenedLog {
+    };
+    before_rename();
+    let is_empty = previous.metadata().is_ok_and(|m| m.len() == 0);
+    let rename_failed = !is_empty && rotate_previous_logs(path).is_err();
+    let file = if is_empty || rename_failed {
+        previous
+    } else {
+        append_to(path, true).ok()?
+    };
+    Some(OpenedLog {
         file,
         rename_failed,
     })
@@ -641,7 +644,7 @@ mod tests {
         logger.log(LogLevel::Debug, "debug should be filtered out");
         logger.log(
             LogLevel::Info,
-            r"hello from C:\Users\AliceRider on DESKTOP-TESTBOX",
+            r"hello from DESKTOP-TESTBOX at C:\Users\AliceRider",
         );
         logger.shutdown();
 
@@ -758,7 +761,16 @@ mod tests {
             (r"C:\Users\Jane Doe\x.txt", r"<USER_PATH>\x.txt"),
             (r"C:\Users\Janet\x.txt", r"<USER_PATH>\x.txt"),
             (r"C:\Users\Janet", "<USER_PATH>"),
-            (r"from C:\Users\Jane on host", "from <USER_PATH> on host"),
+            // End of the path, with no separator after the longer name.
+            (r"C:\Users\Jane Doe", "<USER_PATH>"),
+            (r"C:\Users\Jane-Old", "<USER_PATH>"),
+            (r#""C:\Users\Jane Doe", next"#, r#""<USER_PATH>", next"#),
+            ("c:/users/JANE Doe; next", "<USER_PATH>; next"),
+            (r"C:\\Users\\jane doe", "<USER_PATH>"),
+            // Lowercasing U+0130 changes the length of the line.
+            ("\u{130} c:/users/jane Doe", "\u{130} <USER_PATH>"),
+            // Ambiguous with a longer name, so the rest of the line goes too.
+            (r"from C:\Users\Jane on host", "from <USER_PATH>"),
         ] {
             assert_eq!(scrub_pii(input, &ctx), expected, "{input}");
         }
@@ -841,6 +853,69 @@ mod tests {
         assert_eq!(active, "first\nstill first\n");
         assert!(fallback.contains("second"));
         assert!(!rotated);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_being_moved_aside_cannot_be_taken_by_another_launch() {
+        let dir = temp_path("rotation-race");
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("rtzwift.log");
+        fs::write(&path, "crash evidence\n").expect("seed log");
+
+        let mut second = None;
+        let first = open_log_with(&path, || second = open_log(&path));
+        let second_opened = second.is_some();
+        let kept = read_or_empty(dir.join("rtzwift.1.log"));
+        let first_opened = first.is_some();
+        drop((first, second));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!second_opened, "two launches own the same log");
+        assert!(first_opened);
+        assert_eq!(kept, "crash evidence\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn simultaneous_launches_leave_one_owner_and_rotate_once() {
+        const LAUNCHES: usize = 8;
+        for round in 0..20 {
+            let dir = temp_path(&format!("simultaneous-{round}"));
+            fs::create_dir_all(&dir).expect("create dir");
+            let path = dir.join("rtzwift.log");
+            fs::write(&path, "crash evidence\n").expect("seed log");
+
+            let barrier = std::sync::Barrier::new(LAUNCHES);
+            let owners: Vec<OpenedLog> = thread::scope(|scope| {
+                let launches: Vec<_> = (0..LAUNCHES)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            open_log(&path)
+                        })
+                    })
+                    .collect();
+                launches
+                    .into_iter()
+                    .filter_map(|launch| launch.join().expect("launch"))
+                    .collect()
+            });
+            let count = owners.len();
+            for owner in &owners {
+                (&owner.file).write_all(b"owner\n").expect("write");
+            }
+            drop(owners);
+            let active = read_or_empty(path);
+            let kept = read_or_empty(dir.join("rtzwift.1.log"));
+            let rotated_twice = dir.join("rtzwift.2.log").exists();
+            let _ = fs::remove_dir_all(&dir);
+
+            assert_eq!(count, 1, "round {round}");
+            assert_eq!(active, "owner\n", "round {round}");
+            assert_eq!(kept, "crash evidence\n", "round {round}");
+            assert!(!rotated_twice, "round {round}");
+        }
     }
 
     #[test]
