@@ -11,6 +11,7 @@ Remote and asynchronous development is a permanent project requirement, not a te
 - Make outputs useful to both humans and automation: concise summaries, machine-readable results, exact revisions, coverage, explicit failures and unknowns, sanitized visual evidence where appropriate, and the next required human action.
 - Keep tests bounded, cancellable and recoverable. Use wall-clock limits independent of frame or swap progress, limit storage, and clean up only test-owned resources. The tested application must remain usable if a controller disconnects or a test fails.
 - Build the smallest useful tool when a real need appears. Improve test infrastructure alongside the rendering engine rather than waiting for complete automation or making a full toolchain a prerequisite for every change.
+- Keep a diagnostic or validation tool that proved useful in the repository, with the command to run it, so that another agent can reuse it after the session that wrote it ends.
 - Human judgment remains essential for architecture decisions, risk acceptance, image quality and final qualification. Do not infer approval from an automated result.
 
 ## Three complementary levels of evidence
@@ -30,6 +31,12 @@ python scripts/test_gl_host.py C:\rtz-target\<topic>\release\rtzwift.dll --expec
 ```
 
 Exit code 6 means that nothing failed but that some checks could not run, such as cases that need Mesa's version override on a hardware driver. Report those as untested. A known defect carries a `known_failure` marker, which the fix must remove.
+
+A change to the `config.toml` parser needs no OpenGL. [`tests/parser_sweep.rs`](../../tests/parser_sweep.rs) compares it with the parser it replaced and runs on any system. `cargo test` includes the quick sweep. Run the full one after such a change:
+
+```powershell
+cargo test --release --test parser_sweep -- --ignored --nocapture
+```
 
 Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only, and so is the CI job that runs `scripts/test_gl_host.py` on Windows with Mesa. A pull request that has none of the three levels should say so.
 
