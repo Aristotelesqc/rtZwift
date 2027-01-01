@@ -40,7 +40,7 @@ GitHub Issues are the only tracking system. Follow [docs/agents/issues-and-label
 ## Pull requests and branches
 
 - **Permanent branches:** `main` (promoted, stable) and `dev` (day-to-day integration). Feature pull requests target `dev`.
-- **Branch naming:** `<type>/<short-topic>` where `type` is one of `feat`, `fix`, `docs`, `adr`, `chore`, `proto`, `ci`, or Claude Code's `claude/<topic>`.
+- **Branch naming:** `<type>/<short-topic>` where `type` is one of `feat`, `fix`, `docs`, `adr`, `chore`, `proto`, `ci`, Claude Code's `claude/<topic>`, or Dependabot's `dependabot/<...>`.
 - **Worktrees, sync, and post-merge cleanup:** Follow [docs/agents/pr-workflow.md](docs/agents/pr-workflow.md). Read it at session start, before creating a worktree, and before merging or closing a pull request — a merge or close is not complete until cleanup is done.
 - **Pull request body:** Follow `.github/pull_request_template.md` and name the issue advanced (`Refs #N`) or closed (`Closes #N`, only when every acceptance criterion is verified), or state `No issue: <reason>`.
 - **Stacked pull requests:** State `Stacked on #<base>` in the summary and never merge before the base. Merge with a merge commit (no squash, no rebase-merge) and retarget dependent pull requests before deleting the merged branch.
@@ -67,6 +67,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release -p rtzwift
+```
+
+On Linux, run Clippy for the Windows target. Without `--target`, it fails on code that only the Windows build uses:
+
+```bash
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 ```
 
 On Windows, prefer a short external `CARGO_TARGET_DIR` (for example `C:\rtz-target\<topic>`) when building from worktrees to avoid long-path issues and keep worktrees clean.
