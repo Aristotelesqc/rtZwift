@@ -313,6 +313,14 @@ impl Gl for MockGl {
         self.get(("query", target, stream)) as i32
     }
 
+    fn program_resources(&self, program: u32, interface: u32) -> i32 {
+        self.get(("resources", program, interface)) as i32
+    }
+
+    fn pipeline_int(&self, pipeline: u32, name: u32) -> i32 {
+        self.get(("pipeline", pipeline, name)) as i32
+    }
+
     fn program_int(&self, program: u32, name: u32) -> i32 {
         self.get(("program", program, name)) as i32
     }

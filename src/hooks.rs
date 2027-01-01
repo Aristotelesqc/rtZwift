@@ -483,8 +483,13 @@ mod platform {
         }
     }
 
-    /// A conditional rendering call reached the host's current context.
+    /// A conditional rendering call reached the host's current context. Asking
+    /// whether it goes into a display list is the one query of the proof work
+    /// before a candidate appears (ADR 0003 §3): later, nobody could tell (§2).
     pub fn note_conditional_render() {
+        if crate::proof::is_conditional_render_unknown() {
+            return;
+        }
         let Some((_, table)) = gl_dispatch::current_table(gl_dispatch::real_current_hglrc) else {
             return;
         };
@@ -959,9 +964,12 @@ mod platform {
             |table| {
                 let _incoming = LastErrorGuard::capture();
                 let res = catch_unwind(AssertUnwindSafe(|| {
-                    if let Ok(mut pass) = table.pass.lock() {
-                        pass.delete_objects();
-                    }
+                    // Also after a panic: the objects can outlive the context.
+                    table
+                        .pass
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .delete_objects();
                     if let Ok(mut objs) = table.proxy_objects.lock() {
                         let objs_ref: &mut ProxyGlObjects = &mut objs;
                         let drained = objs_ref.delete_all_current();

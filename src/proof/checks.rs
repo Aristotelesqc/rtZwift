@@ -33,6 +33,7 @@ reasons! {
     OldContext = "opengl-older-than-4.5",
     MissingFunction = "missing-opengl-function",
     UnknownProfile = "unknown-context-profile",
+    ClipDistances = "too-many-clip-distances",
     /// The driver did not compile a shader of ours.
     ShaderFailed = "shader-failed",
     DisplayList = "display-list-open",
@@ -44,6 +45,8 @@ reasons! {
     ConditionalRenderUnknown = "conditional-rendering-unknown",
     OpenQuery = "host-query-open",
     ProgramNotRestorable = "host-program-deleted-or-unlinked",
+    /// Binding another program resets the host's choice of subroutines.
+    Subroutines = "host-program-has-subroutines",
     WindowFramebuffer = "window-framebuffer",
     IncompleteFramebuffer = "incomplete-framebuffer",
     NotOneColorImage = "not-one-color-image",
@@ -89,7 +92,13 @@ const fn vendor_switch(extension: &'static str, value: u32) -> VendorState {
 }
 
 /// Every vendor state that is checked.
-static VENDOR_STATES: [VendorState; 14] = [
+static VENDOR_STATES: [VendorState; 15] = [
+    VendorState {
+        extension: "GL_AMD_depth_clamp_separate",
+        value: 0x901E, // GL_DEPTH_CLAMP_NEAR_AMD, then _FAR_AMD
+        // The guard handles GL_DEPTH_CLAMP, which always sets both.
+        is_active: |gl, near| gl.is_enabled(near) != gl.is_enabled(near + 1),
+    },
     vendor_switch("GL_EXT_depth_bounds_test", 0x8890),
     VendorState {
         extension: "GL_EXT_window_rectangles",
@@ -158,6 +167,7 @@ pub struct Context {
     /// One bit per entry of [`VENDOR_STATES`].
     vendor_states: u32,
     nv_coverage_samples: bool,
+    nv_texture_samples: bool,
     amd_storage_samples: bool,
 }
 
@@ -186,7 +196,7 @@ impl Context {
         };
         let clip_distances = count(MAX_CLIP_DISTANCES);
         if clip_distances > MAX_CLIP_DISTANCES_COVERED {
-            return Err(skip(Reason::UnknownProfile));
+            return Err(skip(Reason::ClipDistances));
         }
         let version = (gl.int(MAJOR_VERSION), gl.int(MINOR_VERSION));
         let vendor_states = VENDOR_STATES
@@ -206,6 +216,7 @@ impl Context {
             pipeline_statistics: version >= (4, 6)
                 || gl.has_extension("GL_ARB_pipeline_statistics_query"),
             vendor_states,
+            nv_texture_samples: gl.has_extension("GL_NV_texture_multisample"),
             nv_coverage_samples: gl.has_extension("GL_NV_framebuffer_multisample_coverage"),
             amd_storage_samples: gl.has_extension("GL_AMD_framebuffer_multisample_advanced"),
         })
@@ -324,8 +335,51 @@ fn check_program(gl: &impl Gl) -> Result<(), Skip> {
     {
         return Err(skip(Reason::ProgramNotRestorable));
     }
+    check_subroutines(gl, program)
+}
+
+/// The choice of subroutines belongs to the context, and every change of the
+/// program in use resets it, without an error.
+fn check_subroutines(gl: &impl Gl, program: u32) -> Result<(), Skip> {
+    // `glGetProgramStageiv` would fail on a program without that stage.
+    let check = |program: u32| {
+        for interface in SUBROUTINE_UNIFORMS {
+            if program != 0 && gl.program_resources(program, interface) != 0 {
+                return Err(Skip {
+                    reason: Reason::Subroutines,
+                    detail: interface,
+                });
+            }
+        }
+        Ok(())
+    };
+    check(program)?;
+    // Without a current program, each stage comes from the pipeline.
+    let pipeline = gl.int(PROGRAM_PIPELINE_BINDING) as u32;
+    if program == 0 && pipeline != 0 {
+        for stage in SHADER_STAGES {
+            check(gl.pipeline_int(pipeline, stage) as u32)?;
+        }
+    }
     Ok(())
 }
+
+const SHADER_STAGES: [u32; 6] = [
+    0x8B31, // GL_VERTEX_SHADER
+    0x8E88, // GL_TESS_CONTROL_SHADER
+    0x8E87, // GL_TESS_EVALUATION_SHADER
+    0x8DD9, // GL_GEOMETRY_SHADER
+    0x8B30, // GL_FRAGMENT_SHADER
+    0x91B9, // GL_COMPUTE_SHADER
+];
+const SUBROUTINE_UNIFORMS: [u32; 6] = [
+    0x92EE, // GL_VERTEX_SUBROUTINE_UNIFORM
+    0x92EF, // GL_TESS_CONTROL_SUBROUTINE_UNIFORM
+    0x92F0, // GL_TESS_EVALUATION_SUBROUTINE_UNIFORM
+    0x92F1, // GL_GEOMETRY_SUBROUTINE_UNIFORM
+    0x92F2, // GL_FRAGMENT_SUBROUTINE_UNIFORM
+    0x92F3, // GL_COMPUTE_SUBROUTINE_UNIFORM
+];
 
 fn find_scene(gl: &impl Gl, context: &Context) -> Result<Scene, Skip> {
     if gl.int(DRAW_FRAMEBUFFER_BINDING) == 0 {
@@ -348,11 +402,12 @@ fn find_scene(gl: &impl Gl, context: &Context) -> Result<Scene, Skip> {
         (Some(buffer), None) if is_color_attachment(buffer) => buffer,
         _ => return Err(skip(Reason::NotOneColorImage)),
     };
-    let name = gl.attachment_int(attachment, ATTACHMENT_OBJECT_NAME) as u32;
+    // The name can only be asked for once there is an object.
+    let name = || gl.attachment_int(attachment, ATTACHMENT_OBJECT_NAME) as u32;
     let (image, size, samples, format) =
         match gl.attachment_int(attachment, ATTACHMENT_OBJECT_TYPE) as u32 {
-            kind if kind == TEXTURE as u32 => find_texture(gl, attachment, name)?,
-            RENDERBUFFER => find_renderbuffer(gl, context, name)?,
+            kind if kind == TEXTURE as u32 => find_texture(gl, context, attachment, name())?,
+            RENDERBUFFER => find_renderbuffer(gl, context, name())?,
             _ => return Err(skip(Reason::NotOneColorImage)),
         };
     let copy_format = copy_format(format).ok_or(Skip {
@@ -375,7 +430,12 @@ fn find_scene(gl: &impl Gl, context: &Context) -> Result<Scene, Skip> {
 
 type Image = (SceneImage, Size, i32, u32);
 
-fn find_texture(gl: &impl Gl, attachment: u32, name: u32) -> Result<Image, Skip> {
+fn find_texture(
+    gl: &impl Gl,
+    context: &Context,
+    attachment: u32,
+    name: u32,
+) -> Result<Image, Skip> {
     if !gl.is_texture(name) {
         return Err(skip(Reason::DeletedImage));
     }
@@ -398,6 +458,16 @@ fn find_texture(gl: &impl Gl, attachment: u32, name: u32) -> Result<Image, Skip>
         height: gl.texture_level_int(name, TEXTURE_HEIGHT),
     };
     let samples = gl.texture_level_int(name, TEXTURE_SAMPLES);
+    // Fewer stored colors than coverage samples: the copy would not match.
+    if samples > 0
+        && context.nv_texture_samples
+        && gl.texture_level_int(name, TEXTURE_COLOR_SAMPLES_NV) != samples
+    {
+        return Err(Skip {
+            reason: Reason::Samples,
+            detail: samples as u32,
+        });
+    }
     let format = gl.texture_level_int(name, TEXTURE_INTERNAL_FORMAT) as u32;
     Ok((SceneImage::Texture(name), size, samples, format))
 }
@@ -591,6 +661,15 @@ mod tests {
         refused(Reason::ProgramNotRestorable, |gl| {
             gl.answer("program", 13, LINK_STATUS, 0);
         });
+        refused(Reason::Subroutines, |gl| {
+            gl.answer("resources", 13, 0x92F2, 1);
+        });
+        refused(Reason::Subroutines, |gl| {
+            gl.set_int(CURRENT_PROGRAM, 0);
+            gl.set_int(PROGRAM_PIPELINE_BINDING, 6);
+            gl.answer("pipeline", 6, 0x8B31, 14);
+            gl.answer("resources", 14, 0x92EE, 1);
+        });
         refused(Reason::WindowFramebuffer, |gl| {
             gl.set_int(DRAW_FRAMEBUFFER_BINDING, 0);
         });
@@ -626,6 +705,14 @@ mod tests {
         }
         refused(Reason::Samples, |gl| {
             gl.answer("texture_int", 40, TEXTURE_SAMPLES, 6);
+        });
+        refused(Reason::Samples, |gl| {
+            gl.add_extension("GL_NV_texture_multisample");
+            gl.answer("texture_int", 40, TEXTURE_SAMPLES, 4);
+            gl.answer("texture_int", 40, TEXTURE_COLOR_SAMPLES_NV, 2);
+        });
+        refused(Reason::ClipDistances, |gl| {
+            gl.set_int(MAX_CLIP_DISTANCES, 33);
         });
     }
 

@@ -37,6 +37,9 @@ pub const COLOR_ATTACHMENT31: u32 = 0x8CFF;
 pub const ATTACHMENT_OBJECT_TYPE: u32 = 0x8CD0;
 pub const ATTACHMENT_OBJECT_NAME: u32 = 0x8CD1;
 pub const ATTACHMENT_TEXTURE_LEVEL: u32 = 0x8CD2;
+pub const PROGRAM_PIPELINE_BINDING: u32 = 0x825A;
+pub const ACTIVE_RESOURCES: u32 = 0x92F5;
+pub const TEXTURE_COLOR_SAMPLES_NV: u32 = 0x9046;
 pub const ATTACHMENT_LAYERED: u32 = 0x8DA7;
 pub const ATTACHMENT_CUBE_MAP_FACE: u32 = 0x8CD3;
 
@@ -138,6 +141,10 @@ pub trait Gl {
     /// The name of the query open on `target`, or 0.
     fn current_query(&self, target: u32, stream: u32) -> i32;
     fn program_int(&self, program: u32, name: u32) -> i32;
+    /// How many active resources `program` has in this interface.
+    fn program_resources(&self, program: u32, interface: u32) -> i32;
+    /// With a shader stage as `name`: the program of that stage, or 0.
+    fn pipeline_int(&self, pipeline: u32, name: u32) -> i32;
     fn draw_framebuffer_status(&self) -> u32;
     fn attachment_int(&self, attachment: u32, name: u32) -> i32;
     fn is_texture(&self, texture: u32) -> bool;
@@ -208,6 +215,8 @@ driver_functions! {
 
     get_query = c"glGetQueryIndexediv" fn(u32, u32, u32, *mut i32);
     get_program = c"glGetProgramiv" fn(u32, u32, *mut i32);
+    get_program_interface = c"glGetProgramInterfaceiv" fn(u32, u32, u32, *mut i32);
+    get_pipeline = c"glGetProgramPipelineiv" fn(u32, u32, *mut i32);
     check_framebuffer = c"glCheckFramebufferStatus" fn(u32) -> u32;
     check_named_framebuffer = c"glCheckNamedFramebufferStatus" fn(u32, u32) -> u32;
     get_attachment = c"glGetFramebufferAttachmentParameteriv" fn(u32, u32, u32, *mut i32);
@@ -584,6 +593,16 @@ impl Gl for RealGl {
 
     fn current_query(&self, target: u32, stream: u32) -> i32 {
         self.read(|out| unsafe { (self.f.get_query)(target, stream, CURRENT_QUERY, out) })
+    }
+
+    fn program_resources(&self, program: u32, interface: u32) -> i32 {
+        self.read(|out| unsafe {
+            (self.f.get_program_interface)(program, interface, ACTIVE_RESOURCES, out);
+        })
+    }
+
+    fn pipeline_int(&self, pipeline: u32, name: u32) -> i32 {
+        self.read(|out| unsafe { (self.f.get_pipeline)(pipeline, name, out) })
     }
 
     fn program_int(&self, program: u32, name: u32) -> i32 {

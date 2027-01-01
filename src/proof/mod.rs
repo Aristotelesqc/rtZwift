@@ -225,9 +225,19 @@ mod platform {
         let Some(pair) = current_pair() else {
             return;
         };
-        let Some((_, table)) = gl_dispatch::current_table(|| pair.hglrc) else {
+        let Some((known, table)) = gl_dispatch::current_table(|| pair.hglrc) else {
             return;
         };
+        if known != pair.hglrc {
+            // The host changed context by a way that no hook sees. The objects
+            // and the conditional rendering state of `table` are of another one.
+            gl_dispatch::refresh_current_context();
+            with_engine(|engine| {
+                engine.count_skip(Reason::OtherPair);
+                engine.qualifier.on_skip(now());
+            });
+            return;
+        }
         let decision = with_engine(|engine| engine.qualifier.on_candidate(pair, now()));
         let draw = match decision {
             None | Some(Decision::Ignore) => return,
@@ -357,6 +367,11 @@ mod platform {
         }
     }
 
+    /// Nothing can be learned about conditional rendering any more.
+    pub fn is_conditional_render_unknown() -> bool {
+        CONDITIONAL_RENDER_UNKNOWN.load(Ordering::Relaxed)
+    }
+
     /// A begin or end of conditional rendering arrived while a display list was
     /// being compiled: from now on, nobody can know whether it is active.
     pub fn conditional_render_was_compiled() {
@@ -366,7 +381,8 @@ mod platform {
 
 #[cfg(windows)]
 pub use platform::{
-    activate, conditional_render_was_compiled, on_context_deleted, on_debug_group, on_present,
+    activate, conditional_render_was_compiled, is_conditional_render_unknown, on_context_deleted,
+    on_debug_group, on_present,
 };
 
 #[cfg(test)]

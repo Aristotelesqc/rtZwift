@@ -13,7 +13,7 @@ Every case runs in fresh child processes, once per mode:
 
 * stock:    the system opengl32.dll alone. The case itself must be correct.
 * off:      the proxy with `proof_pass = "off"`: nothing may change.
-* identity: every bit of the scene stays equal, but it was drawn.
+* identity: every bit of the scene stays equal, and the proxy reports a draw.
 * tint:     the scene has the expected color, and nothing else changed.
 
 --negative-controls needs a DLL built with the `guard-faults` feature. It breaks
@@ -89,6 +89,7 @@ LEGACY = {
     "glAlphaFunc": (None, UINT, FLOAT),
     "glPolygonStipple": (None, PTR),
     "glFinish": (None,),
+    "glGetTexImage": (None, UINT, INT, UINT, UINT, PTR),
     "glTexParameteri": (None, UINT, UINT, INT),
     "glDeleteTextures": (None, INT, PTR),
     "glFeedbackBuffer": (None, INT, UINT, PTR),
@@ -105,6 +106,13 @@ MODERN = {
     "glFramebufferTexture": (None, UINT, UINT, UINT, INT),
     "glCopyImageSubData": (None, UINT, UINT, *[INT] * 4, UINT, UINT, *[INT] * 7),
     "glUniform1i": (None, INT, INT),
+    "glProgramUniform4f": (None, UINT, INT, FLOAT, FLOAT, FLOAT, FLOAT),
+    "glProgramParameteri": (None, UINT, UINT, INT),
+    "glGenProgramPipelines": (None, INT, PTR),
+    "glBindProgramPipeline": (None, UINT),
+    "glUseProgramStages": (None, UINT, UINT, UINT),
+    "glUniformSubroutinesuiv": (None, UINT, INT, PTR),
+    "glGetUniformSubroutineuiv": (None, UINT, INT, PTR),
     "glSampleMaski": (None, UINT, UINT),
     "glSampleCoverage": (None, FLOAT, BYTE),
     "glMinSampleShading": (None, FLOAT),
@@ -361,8 +369,10 @@ class ProofHost(base.Host):
         self.glCompileShader(shader)
         return shader
 
-    def link(self, vertex: str, fragment: str, varying: bytes | None = None) -> int:
+    def link(self, vertex: str, fragment: str, varying: bytes | None = None, separable: bool = False) -> int:
         program = self.glCreateProgram()
+        if separable:
+            self.glProgramParameteri(program, 0x8258, 1)
         for kind, source in ((0x8B31, vertex), (0x8B30, fragment)):
             self.glAttachShader(program, self.compile(kind, source))
         if varying:
@@ -700,13 +710,14 @@ def draw_hud(h: ProofHost) -> None:
     """Left third: opaque. Middle third: translucent. Right third: no HUD."""
     h.glViewport(0, 0, WIDTH, HEIGHT)
     h.glEnable(0x0C11)
-    h.glClearColor(0.2, 0.9, 0.4, 1)
-    h.glScissor(0, 0, WIDTH // 3, HEIGHT)
-    h.glClear(0x4000)
     h.glScissor(WIDTH // 3, 0, WIDTH // 3, HEIGHT)
     h.glEnable(0x0BE2)
     h.glBlendFunc(0x0302, 0x0303)  # GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA
-    h.glUniform4f(h.color_location, 0.9, 0.8, 0.1, HUD_ALPHA)
+    h.glUseProgram(h.hud_program)
+    h.glProgramUniform4f(h.hud_program, 0, 0.9, 0.8, 0.1, HUD_ALPHA)
+    h.glDrawArrays(4, 0, 3)
+    h.glScissor(0, 0, WIDTH // 3, HEIGHT)
+    h.glProgramUniform4f(h.hud_program, 0, 0.2, 0.9, 0.4, 1)
     h.glDrawArrays(4, 0, 3)
     h.glDisable(0x0BE2)
     h.glDisable(0x0C11)
@@ -718,6 +729,8 @@ HUD_ALPHA = 0.25
 def scene_hud(h: ProofHost) -> None:
     """The HUD over a tinted scene against the HUD over the same scene alone."""
     image, reference = h.image(), h.image()
+    color = "#version 450 core\nlayout(location = 0) uniform vec4 color; out vec4 c; void main() { c = color; }"
+    h.hud_program = h.link(h.vertex_source, color)
     h.warm_up(image)
     for seed in (11, 12):
         h.fill(image, like=seed)
@@ -736,17 +749,13 @@ def scene_hud(h: ProofHost) -> None:
             x, y = i // 4 % WIDTH, i // 4 // WIDTH
             delta = (with_pass[i] - without[i]) * 255
             background = (changed_scene[i] - scene[i]) * 255
-            # The host's triangle covers the lower left half of the viewport.
-            covered = (x + 0.5) / WIDTH + (y + 0.5) / HEIGHT < 0.95
             if x < WIDTH // 3:
                 expected, tolerance = 0.0, 0.0
-            elif x < WIDTH // 3 * 2 and covered:
+            elif x < WIDTH // 3 * 2:
                 blended += 1
                 expected, tolerance = (1 - HUD_ALPHA) * background, 1.01
-            elif x >= WIDTH // 3 * 2:
-                expected, tolerance = background, 0.01
             else:
-                continue
+                expected, tolerance = background, 0.01
             if abs(delta - expected) > tolerance:
                 h.problems.append(f"HUD at {x},{y} {'RGBA'[i % 4]}: changed by {delta:.2f} LSB, expected {expected:.2f}")
                 break
@@ -808,13 +817,43 @@ def skipped_once(h: ProofHost, reason: str, image: Image, begin, end) -> None:
 
 
 def skipped_target(h: ProofHost, reason: str, prepare) -> None:
-    """Qualified, then one boundary on another framebuffer."""
-    good = h.image()
-    skipped_once(h, reason, good, prepare, lambda: h.glBindFramebuffer(FB, good.framebuffer))
+    """Qualified, then one boundary on another framebuffer. `prepare` binds it
+    and returns a function that reads everything a pass could damage there."""
+    good, kept = h.image(), {}
+
+    def begin() -> None:
+        kept["read"] = prepare()
+        kept["before"] = kept["read"]()
+        if len(set(kept["before"])) < 20:
+            raise RuntimeError("the target is too uniform to prove anything")
+
+    def end() -> None:
+        if kept["read"]() != kept["before"]:
+            h.problems.append("the skipped target changed")
+        h.glBindFramebuffer(FB, good.framebuffer)
+
+    skipped_once(h, reason, good, begin, end)
+
+
+def read_bound(h: ProofHost) -> bytes:
+    """The pixels of the framebuffer bound for reading."""
+    data = (FLOAT * (WIDTH * HEIGHT * 4))()
+    h.glReadPixels(0, 0, WIDTH, HEIGHT, RGBA, FLOAT_TYPE, data)
+    return bytes(data)
 
 
 def scene_skip_window(h: ProofHost) -> None:
-    skipped_target(h, "window-framebuffer", lambda: h.bind(0))
+    def prepare():
+        h.bind(0)
+        h.glEnable(0x0C11)
+        for x in range(WIDTH):
+            h.glScissor(x, 0, 1, HEIGHT)
+            h.glClearColor(x / 64, 1 - x / 64, 0.5, 1)
+            h.glClear(0x4000)
+        h.glDisable(0x0C11)
+        return lambda: read_bound(h)
+
+    skipped_target(h, "window-framebuffer", prepare)
 
 
 def scene_skip_display_list(h: ProofHost) -> None:
@@ -829,7 +868,8 @@ def scene_skip_display_list(h: ProofHost) -> None:
             h.problems.append("the display list holds calls of the proxy")
 
     # Not `boundary`, which reads the image: that would be compiled too.
-    h.warm_up(image)
+    if h.case.argument != "first":
+        h.warm_up(image)
     before = h.read_image(image)
     h.glNewList(1, 0x1300)
     h.glPushDebugGroup(0x824A, 1, -1, MARKER)
@@ -839,7 +879,12 @@ def scene_skip_display_list(h: ProofHost) -> None:
     if h.read_image(image) != before:
         h.problems.append("the image changed")
     h.note_errors("display list")
-    h.skip_then_recover(image, "display-list-open")
+    if h.case.argument != "first":
+        h.skip_then_recover(image, "display-list-open")
+        return
+    h.present("present after a skip")
+    h.warm_up(image, 3)
+    h.frame(image, "drawn")
 
 
 def empty_query(h: ProofHost) -> int:
@@ -1006,23 +1051,40 @@ def scene_skip_unlinked_program(h: ProofHost) -> None:
     skipped_once(h, "host-program-deleted-or-unlinked", image, begin, end)
 
 
-def texture_target(h: ProofHost, target: int, format: int, layout: int, kind: int, attach) -> None:
-    """A framebuffer on a texture that is not an accepted scene."""
+def texture_target(h: ProofHost, target: int, format: int, layout: int, kind: int, attach):
+    """A framebuffer on a texture that is not an accepted scene. Returns a
+    function that reads all its layers, faces and levels."""
+    texel_bytes = 16 if kind == FLOAT_TYPE else 4
+    images: list[tuple[int, int, int]] = []  # Target, level, byte count.
     texture = h.gen(h.glGenTextures)
     h.glBindTexture(target, texture)
     if target == TEX_ARRAY:
-        h.glTexImage3D(target, 0, format, WIDTH, HEIGHT, 2, 0, layout, kind, None)
+        images.append((target, 0, WIDTH * HEIGHT * 2 * texel_bytes))
+        h.glTexImage3D(target, 0, format, WIDTH, HEIGHT, 2, 0, layout, kind, h.random.randbytes(images[-1][2]))
     else:
         faces = range(0x8515, 0x851B) if target == TEX_CUBE else [target]
         for face in faces:
             for level in range(2):
                 side = WIDTH >> level
-                h.glTexImage2D(face, level, format, side, side, 0, layout, kind, None)
+                images.append((face, level, side * side * texel_bytes))
+                h.glTexImage2D(face, level, format, side, side, 0, layout, kind, h.random.randbytes(images[-1][2]))
     h.glTexParameteri(target, 0x813D, 1 if target != TEX_ARRAY else 0)
     h.glBindTexture(target, 0)
     h.glBindFramebuffer(FB, h.gen(h.glGenFramebuffers))
     attach(texture)
     h.require_complete()
+
+    def read() -> bytes:
+        result = b""
+        h.glBindTexture(target, texture)
+        for face, level, count in images:
+            data = (BYTE * count)()
+            h.glGetTexImage(face, level, layout, kind, data)
+            result += bytes(data)
+        h.glBindTexture(target, 0)
+        return result
+
+    return read
 
 
 SKIPPED_TEXTURES = {
@@ -1052,27 +1114,30 @@ def scene_skip_texture(h: ProofHost) -> None:
 
 
 def scene_skip_two_images(h: ProofHost) -> None:
-    def prepare() -> None:
-        first = h.image()
-        h.image()  # Its framebuffer is now bound.
+    def prepare():
+        first, second = h.image(), h.image()
         h.attach(COLOR0 + 1, first)
         h.glDrawBuffers(2, (UINT * 2)(COLOR0, COLOR0 + 1))
         h.require_complete()
+        return lambda: b"".join(h.read_image(image)[0].tobytes() for image in (first, second))
 
     skipped_target(h, "not-one-color-image", prepare)
 
 
 def scene_skip_incomplete(h: ProofHost) -> None:
-    skipped_target(h, "incomplete-framebuffer", lambda: h.bind(h.gen(h.glGenFramebuffers)))
+    image = h.image()
+    empty = h.gen(h.glGenFramebuffers)
+    skipped_once(h, "incomplete-framebuffer", image, lambda: h.bind(empty), lambda: h.bind(image.framebuffer))
 
 
 def scene_skip_deleted_image(h: ProofHost) -> None:
     """Another context deletes the scene, which stays attached here."""
 
-    def prepare() -> None:
+    def prepare():
         image = h.image()
         with h.reading():
             h.glDeleteTextures(1, c.byref(UINT(image.name)))
+        return lambda: read_bound(h)
 
     skipped_target(h, "color-image-deleted", prepare)
 
@@ -1085,6 +1150,44 @@ def scene_skip_no_unit(h: ProofHost) -> None:
             h.glBindSampler(unit, name)
 
     skipped_once(h, "no-free-texture-unit", h.image(), lambda: bind(sampler), lambda: bind(0))
+
+
+SUBROUTINES = """#version 450 core
+subroutine vec4 Choice();
+layout(index = 0) subroutine(Choice) vec4 red() { return vec4(1, 0, 0, 1); }
+layout(index = 1) subroutine(Choice) vec4 green() { return vec4(0, 1, 0, 1); }
+layout(location = 0) subroutine uniform Choice choice;
+out vec4 c;
+void main() { c = choice(); }
+"""
+
+
+def scene_skip_subroutines(h: ProofHost) -> None:
+    """Binding another program would reset the choice that the host made."""
+    image = h.image()
+
+    def begin() -> None:
+        # A separable program must declare the output again.
+        vertex = h.vertex_source.replace("void main", "out gl_PerVertex { vec4 gl_Position; }; void main")
+        program = h.link(vertex, SUBROUTINES, separable=h.case.argument == "pipeline")
+        if h.case.argument == "pipeline":
+            pipeline = h.gen(h.glGenProgramPipelines)
+            h.glUseProgramStages(pipeline, 0xFFFFFFFF, program)
+            h.glUseProgram(0)
+            h.glBindProgramPipeline(pipeline)
+        else:
+            h.glUseProgram(program)
+        h.glUniformSubroutinesuiv(0x8B30, 1, c.byref(UINT(1)))
+
+    def end() -> None:
+        chosen = UINT()
+        h.glGetUniformSubroutineuiv(0x8B30, 0, c.byref(chosen))
+        if chosen.value != 1:
+            h.problems.append(f"the host chose subroutine 1, and now has {chosen.value}")
+        h.glBindProgramPipeline(0)
+        h.glUseProgram(h.program)
+
+    skipped_once(h, "host-program-has-subroutines", image, begin, end)
 
 
 def scene_skip_old_context(h: ProofHost) -> None:
@@ -1173,6 +1276,9 @@ def scene_second_window(h: ProofHost) -> None:
     image = h.image()
     h.warm_up(image)
     first, other = (h.window, h.dc), h.new_window()
+    h.show(other)
+    h.touch_window(image.framebuffer)
+    h.show(first)
     for _ in range(3):
         h.frame(image, "drawn")
         h.show(other)
@@ -1189,7 +1295,7 @@ def scene_replaced_window(h: ProofHost) -> None:
     h.warm_up(image)
     h.frame(image, "drawn")
     h.show(h.new_window())
-    h.glBindFramebuffer(FB, image.framebuffer)
+    h.touch_window(image.framebuffer)
     for _ in range(299):
         h.present("present elsewhere")
     h.frame(image, "other-context-or-window")
@@ -1230,19 +1336,25 @@ def skip_cases() -> list[Case]:
     names = {
         "window": {},
         "display-list": {},
+        "display-list-first": {"scene": "display-list", "argument": "first"},
         "conditional": {},
         "conditional-in-list": {},
         "transform-feedback": {},
         "feedback-mode": {},
         "deleted-program": {},
         "unlinked-program": {},
+        "subroutines": {},
+        "subroutines-in-pipeline": {"scene": "subroutines", "argument": "pipeline"},
         "two-images": {},
         "incomplete": {},
         "deleted-image": {},
         "no-unit": {},
         "old-context": {"version": (4, 4), "mesa_env": {"MESA_GL_VERSION_OVERRIDE": "4.4COMPAT"}},
     }
-    cases = [Case(f"skip-{name}", "skip_" + name.replace("-", "_"), **more) for name, more in names.items()]
+    cases = []
+    for name, more in names.items():
+        scene = more.pop("scene", name)
+        cases.append(Case(f"skip-{name}", "skip_" + scene.replace("-", "_"), **more))
     cases += [Case(f"skip-{name}", "skip_texture", argument=name) for name in SKIPPED_TEXTURES]
     cases += [Case(f"skip-query-{name}", "skip_queries", argument=name) for name in QUERIES]
     return cases
@@ -1286,7 +1398,7 @@ DEFENSIVE = {
     "primitive_restart_fixed_index": NOT_INDEXED,
     "dither": "llvmpipe does not dither these formats",
     "polygon_smooth": "llvmpipe draws the same triangle",
-    "polygon_stipple": "llvmpipe ignores the pattern, for the host too",
+    "polygon_stipple": "some llvmpipe versions ignore the pattern, for the host too",
     "sample_shading": "gl_SampleID already asks for one run per sample",
     "clip_distances": "llvmpipe ignores distances that the shader does not write",
     "clip_control": "the triangle covers everything either way, and is never culled",
@@ -1319,6 +1431,7 @@ def guard_entries_in_source() -> set[str]:
 # Child process
 # --------------------------------------------------------------------------
 
+LOG_PROBLEM = "log: "
 SUMMARY = re.compile(r"proof pass \w+: (drawn=.*)")
 
 
@@ -1359,7 +1472,7 @@ def child_main(argv: list[str]) -> int:
         host.note_errors("end")
         host.close()
         if mode != "stock" and (problem := log_problem(host)):
-            host.problems.append(problem)
+            host.problems.append(LOG_PROBLEM + problem)
         if mode.endswith("-trace"):
             problem = base.wait_for_text("rtzwift-frame-trace-f6.txt", ["[coverage]", "unwrapped_wgl_proc_count="])
             host.problems += [problem] if problem else []
@@ -1459,12 +1572,18 @@ def run_cases(options: base.Options, cases: list[Case], jobs: int, expected_sha:
     return reports
 
 
-def try_fault(options: base.Options, case: Case, fault: str) -> list[str]:
-    """What the first pass that notices the fault says."""
+def try_fault(options: base.Options, case: Case, fault: str) -> tuple[list[str], str | None]:
+    """What the first pass that notices the fault says about the image, the
+    state or the GL errors; or why the run itself proves nothing."""
     for mode in ("identity", "tint"):
-        if problems := problems_of(run_child(options, case, mode, fault)):
-            return problems
-    return []
+        result = run_child(options, case, mode, fault)
+        if "problems" not in result:
+            return [], result.get("exception") or result.get("unavailable") or "no result"
+        if problems := [text for text in result["problems"] if not text.startswith(LOG_PROBLEM)]:
+            return problems, None
+        if result["problems"]:
+            return [], result["problems"][0]
+    return [], None
 
 
 def negative_controls(options: base.Options, jobs: int) -> int:
@@ -1479,10 +1598,12 @@ def negative_controls(options: base.Options, jobs: int) -> int:
         names = [f"remove:{name}" for name in GUARDED] + [f"keep:{name}" for name in (*GUARDED, *RESTORED)]
         runs = {name: pool.submit(try_fault, options, case, name) for name in ["", *names]}
         for name, future in runs.items():
-            problems = future.result()
+            problems, broken = future.result()
             action, _, entry = name.partition(":")
             shown = problems[0][:150] if problems else "nothing noticed"
-            if not name:
+            if broken:
+                status, shown, name = "FAILED", broken[:300], name or "no fault"
+            elif not name:
                 status, name = ("FAILED" if problems else "PASSED"), "no fault"
             elif problems:
                 status = "PASSED"

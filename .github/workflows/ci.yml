@@ -146,7 +146,7 @@ jobs:
         with:
           name: test-only-guard-faults-${{ steps.build_meta.outputs.compiled_short_sha }}
           path: target/guard-faults/release/rtzwift.dll
-          retention-days: 1
+          retention-days: 7
 
   # Level A evidence on a software driver (docs/agents/hybrid-development.md).
   # A separate job, so that the job above keeps testing GDI Generic 1.1.
@@ -171,12 +171,6 @@ jobs:
         with:
           name: rtzwift-${{ needs.windows.outputs.compiled_short_sha }}
           path: artifact
-
-      - name: Download the DLL for the negative controls
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-only-guard-faults-${{ needs.windows.outputs.compiled_short_sha }}
-          path: guard-faults
 
       # The runner has no GPU, so Microsoft's opengl32.dll falls back to the
       # driver registered under MSOGL. This keeps the real WGL runtime between
@@ -220,6 +214,13 @@ jobs:
         run: >-
           python -B scripts/test_gl_proof.py artifact/target/release/rtzwift.dll
           --expected-sha "$env:RTZ_GIT_SHA" --expect-renderer llvmpipe --require-all --json gl-proof-report.json
+
+      - name: Download the DLL for the negative controls
+        if: ${{ !cancelled() && steps.mesa.outcome == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-only-guard-faults-${{ needs.windows.outputs.compiled_short_sha }}
+          path: guard-faults
 
       - name: Check that the proof tests notice a broken state guard
         if: ${{ !cancelled() && steps.mesa.outcome == 'success' }}
