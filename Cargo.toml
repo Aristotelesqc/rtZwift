@@ -7,7 +7,7 @@ description = "Standalone Rust opengl32.dll proxy and rendering pipeline for Zwi
 build = "build.rs"
 
 [workspace]
-members = ["crates/rtzwift-schema"]
+members = ["crates/rtzwift-ctl", "crates/rtzwift-schema"]
 
 [lib]
 name = "rtzwift"

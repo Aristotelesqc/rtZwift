@@ -67,6 +67,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release -p rtzwift
+cargo build --release -p rtzwift-ctl
 ```
 
 On Windows, prefer a short external `CARGO_TARGET_DIR` (for example `C:\rtz-target\<topic>`) when building from worktrees to avoid long-path issues and keep worktrees clean.

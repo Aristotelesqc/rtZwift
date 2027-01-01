@@ -30,12 +30,12 @@ ZwiftApp.exe
               ├── Per-context modern GL dispatch + one-shot frame tracer (off by default)
               ├── [Planned: ADR 0003 / PR 2b] Strict RAII GLStateGuard + pre-HUD proof pass
               ├── [Planned: #4–#6] Depth/normals -> GTAO -> SSGI -> À-Trous -> AgX/CAS/LUT
-              ├── [Planned: ADR 0004 / #23, #40–#42] Config schema, CLI, local control pipe, structured logging & headless measurement
+              ├── [Planned: ADR 0004 / #23, #41, #42] Local control pipe, structured logging & headless measurement
               ├── [Planned: #4] Shader & config.toml hot-reload
               └── [Planned: #43, separate ADR to write] On-screen overlay & hardware telemetry
 ```
 
-See the [ADR index](docs/adr/README.md) for Accepted decisions ([ADR 0001](docs/adr/0001-export-forwarding.md) on export forwarding, Win64 SEH, FFI, and module lifetime; [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) on OpenGL interception, `GL_TIMESTAMP` timing, and the one-shot frame tracer; [ADR 0003](docs/adr/0003-gl-state-guard-and-pre-hud-proof.md) on the OpenGL state guard and pre-HUD proof passes; [ADR 0004](docs/adr/0004-config-control-logging-and-measurement-contracts.md) on configuration, local control, logging, and headless measurement). ADR 0003 and ADR 0004 are accepted decisions whose code is not written yet.
+See the [ADR index](docs/adr/README.md) for Accepted decisions ([ADR 0001](docs/adr/0001-export-forwarding.md) on export forwarding, Win64 SEH, FFI, and module lifetime; [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) on OpenGL interception, `GL_TIMESTAMP` timing, and the one-shot frame tracer; [ADR 0003](docs/adr/0003-gl-state-guard-and-pre-hud-proof.md) on the OpenGL state guard and pre-HUD proof passes; [ADR 0004](docs/adr/0004-config-control-logging-and-measurement-contracts.md) on configuration, local control, logging, and headless measurement). ADR 0003 is an accepted decision whose code is not written yet. ADR 0004 has its shared settings (`crates/rtzwift-schema`) and its first commands (`rtzwift-ctl`, below).
 
 ## Configuration & quick safety check
 
@@ -44,6 +44,22 @@ The shipped `config.toml` sets `enabled = true`, so the hooks and diagnostic log
 To turn `rtZwift` off, set `enabled = false` **and restart Zwift**: the file is read once at startup, and a change made while Zwift is running has no effect until live reload exists (#4). Deleting `opengl32.dll` while Zwift is closed restores stock OpenGL loading.
 
 Logs are scrubbed of user names and paths. They go beside the DLL, or to `%LOCALAPPDATA%\rtZwift\` and then `%TEMP%\` when that folder is not writable.
+
+## Checking your settings with `rtzwift-ctl`
+
+`rtzwift-ctl.exe` is a small command-line program. CI publishes it as its own download, `rtzwift-ctl-<revision>`. Keep it **outside** the Zwift directory. It needs neither Zwift nor a running proxy, and it never installs anything.
+
+```powershell
+.\rtzwift-ctl.exe schema
+.\rtzwift-ctl.exe config validate "C:\path\to\config.toml"
+.\rtzwift-ctl.exe config init .\config.toml
+```
+
+- `schema` lists every setting, what it accepts and its default.
+- `config validate` reports each mistake with its line, and the values rtZwift would use. An unknown setting counts as a mistake, because rtZwift ignores it and only says so in its log.
+- `config init` writes the commented `config.toml` shipped with the DLL. It never overwrites a file.
+
+Add `--json` for one JSON object without local paths or text from your file. Exit codes: 0 success, 1 the operation failed, 2 invalid usage or rejected file, 4 not available in this version. The other commands of ADR 0004 (#40, #41, #42) return 4 for now.
 
 ## Build provenance
 

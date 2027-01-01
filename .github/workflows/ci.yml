@@ -59,6 +59,25 @@ jobs:
       - name: Build release DLL
         run: cargo build --release --locked -p rtzwift
 
+      # Built separately, so that nothing enabled for the CLI reaches the DLL.
+      - name: Build release CLI
+        run: cargo build --release --locked -p rtzwift-ctl
+
+      - name: Check that the CLI stays out of the DLL
+        shell: pwsh
+        run: |
+          $tree = cargo tree --locked -p rtzwift -e normal,build
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+          if ($tree -match 'clap') { throw 'The DLL depends on clap, which is only for rtzwift-ctl' }
+
+      - name: Try the release CLI on the shipped config.toml
+        shell: pwsh
+        run: |
+          $report = target/release/rtzwift-ctl.exe config validate config.toml --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $report.status -ne 'valid') { throw 'The shipped config.toml was not accepted' }
+          $version = target/release/rtzwift-ctl.exe --version
+          if ($version -notmatch [regex]::Escape($env:RTZ_GIT_SHA)) { throw "Unexpected version: $version" }
+
       - name: Write build metadata
         shell: pwsh
         run: |
@@ -92,6 +111,13 @@ jobs:
             target/release/rtzwift.dll
             config.toml
             target/release/build-metadata.txt
+
+      # A separate download: the CLI must not end up in the Zwift directory.
+      - name: Upload the CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtzwift-ctl-${{ steps.build_meta.outputs.compiled_short_sha }}
+          path: target/release/rtzwift-ctl.exe
 
   # Level A evidence on a software driver (docs/agents/hybrid-development.md).
   # A separate job, so that the job above keeps testing GDI Generic 1.1.
