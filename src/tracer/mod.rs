@@ -54,8 +54,9 @@ pub const COLLAPSE_THRESHOLD_NUM: usize = 3;
 pub const COLLAPSE_THRESHOLD_DEN: usize = 4;
 pub const TIMESTAMP_RING_DEPTH: usize = 4;
 pub const MAX_PENDING_TIMESTAMP_AGE: u32 = 64;
-/// Successful presents of other windows in a row, without one from the tracked
-/// window, after which the tracer leaves it (about 5 seconds at 60 Hz).
+/// Successful presents of other windows, added together, without one from the
+/// tracked window, after which the tracer leaves it. This is a count, not a time
+/// limit (5 seconds for a single window at 60 Hz).
 pub const MAX_FOREIGN_PRESENTS: u32 = 300;
 pub const MAX_SAMPLES_PER_TRACE: usize = 16;
 pub const MAX_PROGRAMS_PER_TRACE: usize = 16;

@@ -1703,3 +1703,69 @@ fn a_window_that_still_presents_keeps_its_capture_scope() {
     assert_eq!(tracer.scope(), Some(TEMPORARY));
     assert_eq!(tracer.scoped_frame_count(), 10);
 }
+
+#[test]
+fn scope_adoption_counts_successful_foreign_presents_only_and_is_reported_once() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    let third = PresentScope {
+        hglrc: 0x30,
+        hwnd: 0x33,
+    };
+    present_with_key(&mut tracer, &mut backend, TEMPORARY, 0, true);
+    // Two other windows add up to one present short of the limit.
+    for i in 1..MAX_FOREIGN_PRESENTS {
+        let scope = if i % 2 == 0 { REPLACEMENT } else { third };
+        present(&mut tracer, &mut backend, scope, 0);
+    }
+    for _ in 0..10 {
+        tracer.on_present_swap(
+            REPLACEMENT,
+            false,
+            1920,
+            1080,
+            false,
+            true,
+            0,
+            &mut backend,
+            CoverageReport::default(),
+        );
+    }
+    assert_eq!(tracer.capturing_scope(), Some(TEMPORARY));
+    assert_eq!(tracer.take_scope_adoption(), None);
+
+    present(&mut tracer, &mut backend, REPLACEMENT, 0);
+    assert_eq!(tracer.scope(), Some(REPLACEMENT));
+    assert_eq!(
+        tracer.take_scope_adoption(),
+        Some(ScopeAdoption {
+            abandoned_capture: true
+        })
+    );
+    present(&mut tracer, &mut backend, REPLACEMENT, 0);
+    assert_eq!(tracer.take_scope_adoption(), None);
+
+    // Leaving an idle window is reported without an abandoned capture.
+    for _ in 0..MAX_FOREIGN_PRESENTS {
+        present(&mut tracer, &mut backend, third, 0);
+    }
+    assert_eq!(
+        tracer.take_scope_adoption(),
+        Some(ScopeAdoption {
+            abandoned_capture: false
+        })
+    );
+}
+
+#[test]
+fn a_completed_trace_on_frame_is_not_repeated_on_another_window() {
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    present(&mut tracer, &mut backend, TEMPORARY, 2);
+    assert!(present(&mut tracer, &mut backend, TEMPORARY, 2).is_some());
+    for _ in 0..MAX_FOREIGN_PRESENTS + 10 {
+        assert!(present(&mut tracer, &mut backend, REPLACEMENT, 2).is_none());
+    }
+    assert_eq!(tracer.state(), TracerState::Idle);
+    assert_eq!(tracer.scope(), Some(REPLACEMENT));
+}
