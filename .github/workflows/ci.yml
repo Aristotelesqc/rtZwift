@@ -227,6 +227,28 @@ jobs:
         shell: pwsh
         run: python -B scripts/test_gl_proof.py guard-faults/rtzwift.dll --negative-controls
 
+      # The images show what the DLL of this commit draws. Small, because llvmpipe
+      # is slow: its times say nothing about a GPU.
+      - name: Check that the graphics lab notices broken results
+        if: ${{ !cancelled() && steps.mesa.outcome == 'success' }}
+        shell: pwsh
+        run: python -B scripts/gl_lab.py artifact/target/release/rtzwift.dll --self-test
+
+      - name: Run the graphics lab
+        if: ${{ !cancelled() && steps.mesa.outcome == 'success' }}
+        shell: pwsh
+        run: >-
+          python -B scripts/gl_lab.py artifact/target/release/rtzwift.dll
+          --expected-sha "$env:RTZ_GIT_SHA" --expect-renderer llvmpipe --size 960x540 --frames 5 --out gl-lab
+
+      - name: Upload the images of the graphics lab
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gl-lab-${{ needs.windows.outputs.compiled_short_sha }}
+          path: gl-lab
+          if-no-files-found: ignore
+
       - name: Upload the report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

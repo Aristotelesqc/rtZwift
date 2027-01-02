@@ -45,13 +45,21 @@ cargo build --release -p rtzwift --features guard-faults --target-dir C:\rtz-tar
 python scripts/test_gl_proof.py C:\rtz-target\<topic>-guard-faults\release\rtzwift.dll --negative-controls
 ```
 
+[`scripts/gl_lab.py`](../../scripts/gl_lab.py) is the graphics lab (#29). It shows what the passes of the compiled DLL make of a procedural road scene with cyclists, a fence, leaves and a HUD, without Zwift. Use it while writing a shader: change the shader, build the DLL, run the lab, look at the images. It writes the frame with and without each pass, what each pass changed, the depth of the scene, and a `report.json` with the checks and the cost of each pass:
+
+```powershell
+python scripts/gl_lab.py C:\rtz-target\<topic>\release\rtzwift.dll --expected-sha <revision> --out C:\rtz-target\<topic>\lab
+```
+
+`--view` and `--pass` keep a run short. For the cost at the target resolution, add `--size 3840x2160` on a real GPU: a software driver only proves that the result is correct. A new pass adds its name to `PASSES` and its rule to `expected_value` in this script. What the lab contains, its views and its HUD are in [`scripts/lab_scene.py`](../../scripts/lab_scene.py). Extend them only when a shader needs it. CI runs the lab on every pull request and keeps the images as the `gl-lab-<revision>` artifact.
+
 A change to the `config.toml` parser needs no OpenGL. [`tests/parser_sweep.rs`](../../tests/parser_sweep.rs) compares it with the parser it replaced and runs on any system. `cargo test` includes the quick sweep. Run the full one after such a change:
 
 ```powershell
 cargo test --release --test parser_sweep '--' --ignored --nocapture
 ```
 
-Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only, and so is the CI job that runs both scripts on Windows with Mesa. A pull request that has none of the three levels should say so.
+Two existing checks sit below level A. Rust mocks prove proxy logic only, and Windows CI runs on Microsoft GDI Generic 1.1, which proves export forwarding (ADR 0002 §5). A Wine and Mesa run is level A evidence for that software driver only, and so is the CI job that runs these scripts on Windows with Mesa. A pull request that has none of the three levels should say so.
 
 Keep the Zwift-specific boundary predicate separate from the reusable proof mechanism so the GL state guard and identity/tint tests can advance in isolation before the native predicate is established (#3, ADR 0003). [ADR 0002 §6](../adr/0002-gl-interception-and-frame-tracer.md#6-explicit-deferrals) expects ADR 0003 to incorporate clean-stock #3 findings. ADR 0003 must therefore amend that expectation, and state which decisions stay provisional until those findings exist. No PR 2b code merges before ADR 0003 is accepted.
 
