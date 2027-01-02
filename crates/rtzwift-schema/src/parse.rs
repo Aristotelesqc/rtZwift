@@ -200,7 +200,11 @@ mod tests {
             let other = match setting.kind {
                 Kind::Bool => SettingValue::Bool(true),
                 Kind::Integer { max, .. } => SettingValue::Integer(max),
-                Kind::Choice(names) => SettingValue::Text(names[0]),
+                Kind::Choice(names) => names
+                    .iter()
+                    .map(|name| SettingValue::Text(name))
+                    .find(|name| *name != setting.default)
+                    .expect("two choices"),
                 Kind::Hotkey => SettingValue::Text("F8"),
             };
             assert_ne!(other, setting.default, "{}", setting.key);

@@ -495,7 +495,8 @@ def main(argv: list[str]) -> int:
         print(f"control GetLastError: {control}")
 
         # 2. Cold & warm GetLastError() parity + fail-closed config matrix
-        invalid_cfg = b'enabled = false\nlog_level = "bad" # RIDER_SYNTH_725\n'
+        # Not hexadecimal: the log holds a revision, which could contain it.
+        invalid_cfg = b'enabled = false\nlog_level = "SYNTH_LEVEL" # RIDER_SYNTH_725\n'
         misspelled_cfg = b"enabeld = false\n"
         utf16_cfg = b"\xff\xfe" + "enabled = false\n".encode("utf-16-le")
 
@@ -541,7 +542,7 @@ def main(argv: list[str]) -> int:
                 assert log_text is not None, "invalid config must log fail-closed reason"
                 assert "disabled by configuration" in log_text, log_text
                 assert "enabled=true" not in log_text, log_text
-                for secret in ("RIDER_SYNTH_725", "bad"):
+                for secret in ("RIDER_SYNTH_725", "SYNTH_LEVEL"):
                     assert secret not in log_text, f"log leaked {secret!r}: {log_text}"
                 check_sha(name, log_text)
             elif name == "misspelled":
