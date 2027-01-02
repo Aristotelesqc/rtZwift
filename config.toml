@@ -39,3 +39,13 @@ trace_hotkey = ""
 # a window that stopped presenting (after 300 presents of another window).
 # Invalid values fail closed to 0 (off).
 trace_on_frame = 0
+
+# Optional test shader, for the OpenGL test host (scripts/test_gl_proof.py).
+# "off" (default), "identity" (draws the scene back unchanged) or "tint" (colors
+# the scene). Invalid values fall back to "off". Read at launch only.
+proof_pass = "off"
+
+# Where the test shader draws. "none" (default) never draws anything.
+# "test_marker" waits for a marker that only the OpenGL test host sends, so it
+# draws nothing in Zwift either. Invalid values fall back to "none".
+boundary = "none"

@@ -3,13 +3,15 @@
 //! Milestone 1 & 2a implement directory-independent export forwarding (ADR 0001),
 //! a fail-closed `config.toml` loader with an `enabled` kill-switch, non-blocking
 //! PII-scrubbed diagnostics, per-context modern GL dispatch, measured coverage,
-//! and a one-shot binary frame tracer (ADR 0002).
+//! and a one-shot binary frame tracer (ADR 0002). The proof passes of ADR 0003
+//! (`proof`) are off by default and draw only in the OpenGL test host.
 
 pub mod config;
 pub mod exports;
 pub mod gl_dispatch;
 pub mod hooks;
 pub mod logging;
+pub mod proof;
 pub mod system_gl;
 pub mod trace_writer;
 pub mod tracer;

@@ -110,7 +110,12 @@ pub struct FrameTracer {
     samples: Vec<TargetSample>,
     skipped_samples: u32,
     sampled_fbos: HashSet<u32>,
+    /// Framebuffers written since their last sample and not covered by
+    /// `fbo_has_draws`. Framebuffer 0 stays here until the present at the latest.
     written_fbos: HashSet<u32>,
+    /// The window's latest color write is a clear. Unlike a draw or a blit, it is
+    /// worth a sample only if it is still there at the present.
+    window_cleared: bool,
     programs: Vec<ProgramInfo>,
     inspected_programs: HashSet<u32>,
     current_draw_fbo: u32,
@@ -160,6 +165,7 @@ impl FrameTracer {
             skipped_samples: 0,
             sampled_fbos: HashSet::new(),
             written_fbos: HashSet::new(),
+            window_cleared: false,
             programs: Vec::new(),
             inspected_programs: HashSet::new(),
             current_draw_fbo: 0,
@@ -270,6 +276,7 @@ impl FrameTracer {
         self.skipped_samples = 0;
         self.sampled_fbos.clear();
         self.written_fbos.clear();
+        self.window_cleared = false;
         self.programs.clear();
         self.inspected_programs.clear();
         self.initial_snapshot = None;
@@ -417,6 +424,7 @@ impl FrameTracer {
         self.skipped_samples = 0;
         self.sampled_fbos.clear();
         self.written_fbos.clear();
+        self.window_cleared = false;
         self.programs.clear();
         self.inspected_programs.clear();
         self.fbo_has_draws = false;
@@ -512,7 +520,11 @@ impl FrameTracer {
             return;
         }
         let affects_draw = target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER;
-        if affects_draw && fbo != self.current_draw_fbo && self.fbo_has_draws {
+        // A deleted FBO's name can be reused: the driver says what the draws hit.
+        if affects_draw
+            && self.fbo_has_draws
+            && (fbo != self.current_draw_fbo || fbo != backend.snapshot_state().draw_fbo)
+        {
             self.sample_target(SampleReason::BeforeFboSwitch, backend);
             self.fbo_has_draws = false;
         }
@@ -533,8 +545,7 @@ impl FrameTracer {
             self.sample_target(SampleReason::BeforeClear, backend);
             self.fbo_has_draws = false;
         }
-        // Cleared targets may be reused (ping-pong / multi-pass), so allow resampling.
-        self.sampled_fbos.remove(&self.current_draw_fbo);
+        self.target_cleared(mask & GL_COLOR_BUFFER_BIT != 0, backend);
         self.record_event(EventKind::Clear { mask });
     }
 
@@ -551,8 +562,20 @@ impl FrameTracer {
             self.sample_target(SampleReason::BeforeClear, backend);
             self.fbo_has_draws = false;
         }
-        self.sampled_fbos.remove(&self.current_draw_fbo);
+        self.target_cleared(buffer == GL_COLOR, backend);
         self.record_event(EventKind::ClearBuffer { buffer, drawbuffer });
+    }
+
+    fn target_cleared<B: GlProbeBackend>(&mut self, color: bool, backend: &mut B) {
+        // Deleting the bound FBO rebinds 0 without a hooked call.
+        self.current_draw_fbo = backend.snapshot_state().draw_fbo;
+        // Cleared targets may be reused (ping-pong / multi-pass), so allow resampling.
+        self.sampled_fbos.remove(&self.current_draw_fbo);
+        if color && self.current_draw_fbo == 0 {
+            // Whatever was drawn or blitted there before is gone.
+            self.written_fbos.remove(&0);
+            self.window_cleared = true;
+        }
     }
 
     pub fn on_blit<B: GlProbeBackend>(

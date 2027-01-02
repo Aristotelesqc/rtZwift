@@ -4,7 +4,7 @@ A standalone Rust `opengl32.dll` proxy and pre-HUD GLSL rendering pipeline for m
 
 ## Current status
 
-`rtZwift` is in early development. It does not change Zwift's image yet. What exists today is a passthrough proxy and a diagnostic frame tracer, and neither has been verified in Zwift so far (#2, #3).
+`rtZwift` is in early development. It does not change Zwift's image yet. What exists today is a passthrough proxy, a diagnostic frame tracer, and a first shader pass that only draws in our own OpenGL test program. None of them has been verified in Zwift so far (#2, #3).
 
 - **`dev`:** the day-to-day integration branch, and the one to read.
 - **`main`:** held at the initial bootstrap commit until a first build is ready for broader testing.
@@ -28,14 +28,15 @@ ZwiftApp.exe
         ├── 339 runtime x86_64 jump thunks ──► system opengl32.dll (GetSystemDirectoryW)
         └── 29 WGL / GL hooks
               ├── Per-context modern GL dispatch + one-shot frame tracer (off by default)
-              ├── [Planned: ADR 0003 / PR 2b] Strict RAII GLStateGuard + pre-HUD proof pass
+              ├── Strict RAII GLStateGuard + proof passes, identity and tint (off by default, test host only)
+              ├── [Planned: separate ADR] Recognize Zwift's pre-HUD boundary
               ├── [Planned: #4–#6] Depth/normals -> GTAO -> SSGI -> À-Trous -> AgX/CAS/LUT
               ├── [Planned: ADR 0004 / #23, #41, #42] Local control pipe, structured logging & headless measurement
               ├── [Planned: #4] Shader & config.toml hot-reload
               └── [Planned: #43, separate ADR to write] On-screen overlay & hardware telemetry
 ```
 
-See the [ADR index](docs/adr/README.md) for Accepted decisions ([ADR 0001](docs/adr/0001-export-forwarding.md) on export forwarding, Win64 SEH, FFI, and module lifetime; [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) on OpenGL interception, `GL_TIMESTAMP` timing, and the one-shot frame tracer; [ADR 0003](docs/adr/0003-gl-state-guard-and-pre-hud-proof.md) on the OpenGL state guard and pre-HUD proof passes; [ADR 0004](docs/adr/0004-config-control-logging-and-measurement-contracts.md) on configuration, local control, logging, and headless measurement). ADR 0003 is an accepted decision whose code is not written yet. ADR 0004 has its shared settings (`crates/rtzwift-schema`) and its first commands (`rtzwift-ctl`, below).
+See the [ADR index](docs/adr/README.md) for Accepted decisions ([ADR 0001](docs/adr/0001-export-forwarding.md) on export forwarding, Win64 SEH, FFI, and module lifetime; [ADR 0002](docs/adr/0002-gl-interception-and-frame-tracer.md) on OpenGL interception, `GL_TIMESTAMP` timing, and the one-shot frame tracer; [ADR 0003](docs/adr/0003-gl-state-guard-and-pre-hud-proof.md) on the OpenGL state guard and pre-HUD proof passes; [ADR 0004](docs/adr/0004-config-control-logging-and-measurement-contracts.md) on configuration, local control, logging, and headless measurement). ADR 0003 has its state guard and its two proof passes (`src/proof`). It has no way yet to recognize where Zwift starts to draw its HUD, so `proof_pass` changes nothing in Zwift. ADR 0004 has its shared settings (`crates/rtzwift-schema`) and its first commands (`rtzwift-ctl`, below).
 
 ## Configuration & quick safety check
 
