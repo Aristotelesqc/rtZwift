@@ -41,13 +41,14 @@ import zlib
 import lab_scene
 import test_gl_host as base
 import test_gl_proof as proof
-from test_gl_host import FB, FLOAT, INT, NEAREST, RGBA, RGBA8, TEX_2D, UBYTE, UINT
+from test_gl_host import COLOR_BIT, DRAW_FB, FB, FLOAT, INT, NEAREST, RGBA, RGBA8, TEX_2D, UBYTE, UINT
 
 REPORT_VERSION = 1
 PASSES = ("identity", "tint")
 CASE = proof.Case("lab", "")
 # Frames drawn by the pass before the measure, so that the driver is warm.
 WARM_FRAMES = 8
+WINDOW_SIZE = (160, 120)  # Inside the small window of the host.
 SOFTWARE_RENDERERS = ("llvmpipe", "softpipe", "GDI Generic")
 
 MODERN = {
@@ -217,8 +218,15 @@ class Lab(proof.ProofHost):
             self.draw_scene()
             self.glPushDebugGroup(0x824A, 1, -1, proof.MARKER)
             self.glPopDebugGroup()
-            self.present("present")
+            self.show_frame()
             self.counts[outcome] += 1
+
+    def show_frame(self) -> None:
+        """Present it in the window, as an application does. Mesa on Windows
+        refuses to swap a window that nothing was drawn to since the last swap."""
+        self.glBindFramebuffer(DRAW_FB, 0)
+        self.glBlitFramebuffer(0, 0, self.width, self.height, 0, 0, *WINDOW_SIZE, COLOR_BIT, NEAREST)
+        self.present("present")
 
     def pixels_now(self, layout: int = RGBA, type: int = UBYTE, size: int = 4) -> bytes:
         # A readback that writes nothing must not look like an image.
@@ -235,7 +243,6 @@ def child_main(argv: list[str]) -> int:
         h = Lab(dll, mode, *map(int, size.split("x")))
         result.update(version=h.version_text, renderer=h.renderer, scenes={})
         h.load(lab_scene.VIEWS[views.split(",")[0]])
-        h.touch_window(h.framebuffer)
         # Stock has nothing to warm up or to measure.
         if h.proof:
             h.frames(proof.FIRST_FRAMES, "rehearsed")
@@ -256,7 +263,7 @@ def child_main(argv: list[str]) -> int:
             if hud_first != "1":
                 h.draw_hud()
             pathlib.Path(f"{view}-frame.bin").write_bytes(h.pixels_now())
-            h.present("present")
+            h.show_frame()
         h.note_errors("end")
         h.close()
         if mode != "stock" and (problem := proof.log_problem(h)):
