@@ -314,7 +314,8 @@ mod platform {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::{Mutex, OnceLock};
 
-    use windows_sys::Win32::Foundation::{BOOL, HWND, RECT};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{WindowFromDC, HDC};
     use windows_sys::Win32::Graphics::OpenGL::HGLRC;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;

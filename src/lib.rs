@@ -17,7 +17,8 @@ pub mod tracer;
 #[cfg(windows)]
 mod dll_entry {
     use core::ffi::c_void;
-    use windows_sys::Win32::Foundation::{BOOL, HINSTANCE, TRUE};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HINSTANCE, TRUE};
     use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
     /// Minimal, loader-lock-safe DLL entrypoint.
