@@ -38,6 +38,7 @@ pub const GL_FRONT: u32 = 0x0404;
 pub const GL_BACK: u32 = 0x0405;
 pub const GL_DOUBLEBUFFER: u32 = 0x0C32;
 pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+pub const GL_COLOR: u32 = 0x1800;
 pub const GL_DEPTH: u32 = 0x1801;
 pub const GL_DEPTH_BITS: u32 = 0x0D56;
 pub const GL_VIEWPORT: u32 = 0x0BA2;
