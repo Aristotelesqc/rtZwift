@@ -80,7 +80,8 @@ impl FrameTracer {
     }
 
     pub(super) fn sample_before_present<B: GlProbeBackend>(&mut self, backend: &mut B) {
-        let default_pending = self.written_fbos.remove(&0);
+        let default_pending =
+            self.written_fbos.remove(&0) | std::mem::take(&mut self.window_cleared);
         let draw_pending = std::mem::take(&mut self.fbo_has_draws);
         if !default_pending && !draw_pending {
             return;
@@ -149,7 +150,16 @@ impl FrameTracer {
             return;
         }
         if !self.sampled_fbos.insert(fbo) && reason != SampleReason::BeforePresent {
+            if fbo == 0 {
+                // The window was written again since its sample: what is presented
+                // must still be sampled.
+                self.written_fbos.insert(0);
+            }
             return;
+        }
+        if fbo == 0 {
+            self.written_fbos.remove(&0);
+            self.window_cleared = false;
         }
 
         let saved_read_fbo = backend.save_and_bind_read_fbo(fbo);

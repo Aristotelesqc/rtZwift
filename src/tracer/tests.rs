@@ -1499,6 +1499,122 @@ fn presented_image_survives_fbo_switch_after_sample_limit() {
 }
 
 #[test]
+fn presented_image_is_sampled_after_the_last_window_write() {
+    const DRAW: EventKind = EventKind::DrawArrays {
+        mode: 4,
+        first: 0,
+        count: 3,
+    };
+    type Write = fn(&mut FrameTracer, &mut MockGlBackend);
+    fn bind(tracer: &mut FrameTracer, backend: &mut MockGlBackend, fbo: u32) {
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, backend);
+        backend.snapshot.draw_fbo = fbo;
+    }
+    let scope = PresentScope { hglrc: 1, hwnd: 2 };
+    let draw: Write = |t, b| t.on_draw(DRAW, b);
+    let clear: Write = |t, b| t.on_clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, b);
+    let clear_depth: Write = |t, b| t.on_clear(GL_DEPTH_BUFFER_BIT, b);
+    let clear_buffer: Write = |t, b| t.on_clear_buffer(GL_COLOR, 0, b);
+    let clear_buffer_depth: Write = |t, b| t.on_clear_buffer(GL_DEPTH, 0, b);
+    // The driver falls back to the window without any bind call.
+    let delete_bound_then_clear: Write = |t, b| {
+        bind(t, b, 9);
+        b.snapshot.draw_fbo = 0;
+        t.on_clear(GL_COLOR_BUFFER_BIT, b);
+    };
+
+    // The same, but the next FBO takes the name of the deleted one (1, bound below).
+    let delete_bound_then_draw: Write = |t, b| {
+        bind(t, b, 1);
+        b.snapshot.draw_fbo = 0;
+        t.on_draw(DRAW, b);
+    };
+
+    let clear_offscreen: Write = |t, b| {
+        bind(t, b, 9);
+        t.on_clear(GL_COLOR_BUFFER_BIT, b);
+    };
+
+    // (name, writes after the first window sample, final window sample expected)
+    let cases: [(&str, &[Write], bool); 10] = [
+        ("nothing", &[], false),
+        ("draw", &[draw], true),
+        ("clear", &[clear], true),
+        ("clear then draw", &[clear, draw], true),
+        ("depth clear", &[clear_depth], false),
+        ("clear buffer", &[clear_buffer], true),
+        ("depth clear buffer", &[clear_buffer_depth], false),
+        ("offscreen clear", &[clear_offscreen], false),
+        ("delete then clear", &[delete_bound_then_clear], true),
+        ("delete then draw", &[delete_bound_then_draw], true),
+    ];
+    // With and without the sample limit reached by offscreen targets.
+    for offscreen in [0, 20] {
+        for (name, writes, expected) in cases {
+            let mut tracer = FrameTracer::default();
+            let mut backend = MockGlBackend::default();
+            tracer.begin_capture(2, &mut backend);
+            bind(&mut tracer, &mut backend, 0);
+            tracer.on_draw(DRAW, &mut backend);
+            for fbo in 100..100 + offscreen {
+                bind(&mut tracer, &mut backend, fbo);
+                tracer.on_draw(DRAW, &mut backend);
+            }
+            bind(&mut tracer, &mut backend, 1);
+            bind(&mut tracer, &mut backend, 0);
+            for write in writes {
+                write(&mut tracer, &mut backend);
+            }
+            bind(&mut tracer, &mut backend, 1);
+            let before = tracer.samples.len();
+            tracer.prepare_present_sample(scope, &mut backend);
+
+            let case = format!("{name}, {offscreen} offscreen targets");
+            let last = tracer.samples.last().expect("samples");
+            // A window image already sampled when it was left is not sampled again.
+            let window_samples = tracer.samples.iter().filter(|s| s.fbo == 0).count();
+            assert_eq!(window_samples, 1 + usize::from(expected), "{case}");
+            if expected {
+                assert_eq!(last.fbo, 0, "{case}");
+            } else {
+                assert_eq!(tracer.samples.len(), before, "{case}");
+            }
+            assert!(tracer.samples.len() <= MAX_SAMPLES_PER_TRACE, "{case}");
+        }
+    }
+}
+
+#[test]
+fn returning_to_the_window_costs_one_sample_at_most() {
+    const DRAW: EventKind = EventKind::DrawArrays {
+        mode: 4,
+        first: 0,
+        count: 3,
+    };
+    let scope = PresentScope { hglrc: 1, hwnd: 2 };
+    let mut tracer = FrameTracer::default();
+    let mut backend = MockGlBackend::default();
+    tracer.begin_capture(2, &mut backend);
+    for _ in 0..40 {
+        for fbo in [0, 1] {
+            tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, &mut backend);
+            backend.snapshot.draw_fbo = fbo;
+            tracer.on_draw(DRAW, &mut backend);
+        }
+    }
+    // Clears alone are not worth a sample, except of the presented window.
+    for fbo in [2, 3, 0, 2, 3, 0, 2, 3, 0, 1] {
+        tracer.on_bind_framebuffer(GL_FRAMEBUFFER, fbo, &mut backend);
+        backend.snapshot.draw_fbo = fbo;
+        tracer.on_clear(GL_COLOR_BUFFER_BIT, &mut backend);
+    }
+    tracer.prepare_present_sample(scope, &mut backend);
+    let fbos: Vec<u32> = tracer.samples.iter().map(|s| s.fbo).collect();
+    assert_eq!(fbos, [0, 1, 0]);
+    assert_eq!(tracer.skipped_samples, 0);
+}
+
+#[test]
 fn display_list_skip_count_uses_driver_framebuffer() {
     // A blit to framebuffer 0 is pending, then the host draws while compiling a
     // list. If that draw also targets 0, one image is missed, otherwise two.
