@@ -53,6 +53,17 @@ python scripts/gl_lab.py C:\rtz-target\<topic>\release\rtzwift.dll --expected-sh
 
 `--view` and `--pass` keep a run short. For the cost at the target resolution, add `--size 3840x2160` on a real GPU: a software driver only proves that the result is correct. A new pass adds its name to `PASSES` and its rule to `expected_value` in this script. What the lab contains, its views and its HUD are in [`scripts/lab_scene.py`](../../scripts/lab_scene.py). Extend them only when a shader needs it. CI runs the lab on every pull request and keeps the images as the `gl-lab-<revision>` artifact.
 
+On the development PC, [`scripts/check_gpu.py`](../../scripts/check_gpu.py) runs these checks in one go on the real GPU, outside Zwift: both test scripts, the lab's self-test, and the lab at 4K. Run it on a clean checkout, with a target directory of its own per revision, before merging a change to the proxy, the shaders or these scripts:
+
+```powershell
+$env:RTZ_GIT_SHA = git rev-parse --short=12 HEAD
+$env:CARGO_TARGET_DIR = "C:\rtz-target\$env:RTZ_GIT_SHA"
+cargo build --release --locked -p rtzwift
+python scripts/check_gpu.py "$env:CARGO_TARGET_DIR\release\rtzwift.dll" --expected-sha $env:RTZ_GIT_SHA --out "$env:CARGO_TARGET_DIR\gpu-check"
+```
+
+Post only its `summary.md`. The logs and JSON reports beside it, like any `report.json` of the lab, name the GPU and can hold local paths: keep them local. Exit code 6 means that nothing failed but that some cases could not run on this driver. The negative controls stay a separate run.
+
 A change to the `config.toml` parser needs no OpenGL. [`tests/parser_sweep.rs`](../../tests/parser_sweep.rs) compares it with the parser it replaced and runs on any system. `cargo test` includes the quick sweep. Run the full one after such a change:
 
 ```powershell
