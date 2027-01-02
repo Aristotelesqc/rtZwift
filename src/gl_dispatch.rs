@@ -490,7 +490,7 @@ mod platform {
     use std::ffi::CStr;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-    use windows_sys::Win32::Foundation::BOOL;
+    use windows_sys::core::BOOL;
     use windows_sys::Win32::Graphics::Gdi::HDC;
     use windows_sys::Win32::Graphics::OpenGL::HGLRC;
 
