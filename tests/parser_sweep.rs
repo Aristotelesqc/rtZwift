@@ -14,7 +14,7 @@
 //! means the same file.
 
 use rtzwift::config::Config;
-use rtzwift_schema::{Kind, Setting, SETTINGS};
+use rtzwift_schema::{Kind, Setting, SettingValue, SETTINGS};
 use serde_json::{json, Value};
 
 #[path = "support/parser_851abeb.rs"]
@@ -327,6 +327,8 @@ fn value_of(config: &Config, key: &str) -> String {
         "swap_log_interval" => config.swap_log_interval.to_string(),
         "trace_hotkey" => format!("{:?} {:?}", config.trace_hotkey, config.trace_hotkey_vk()),
         "trace_on_frame" => config.trace_on_frame.to_string(),
+        "proof_pass" => config.proof_pass.name().to_owned(),
+        "boundary" => config.boundary.name().to_owned(),
         _ => panic!("{key} is a new setting: add it to value_of"),
     }
 }
@@ -336,7 +338,12 @@ fn good_line(setting: &Setting) -> String {
     let value = match setting.kind {
         Kind::Bool => "true".to_owned(),
         Kind::Integer { max, .. } => max.to_string(),
-        Kind::Choice(names) => format!("\"{}\"", names[0]),
+        Kind::Choice(names) => {
+            let other = names
+                .iter()
+                .find(|name| SettingValue::Text(name) != setting.default);
+            format!("\"{}\"", other.expect("two choices"))
+        }
         Kind::Hotkey => "\"F8\"".to_owned(),
     };
     format!("{} = {value}\n", setting.key)

@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use rtzwift_schema::{parse, Problem, ProblemKind};
-pub use rtzwift_schema::{parse_trace_hotkey, Config, InvalidHotkey, LogLevel};
+pub use rtzwift_schema::{
+    parse_trace_hotkey, Boundary, Config, InvalidHotkey, LogLevel, ProofPass,
+};
 
 /// Result of attempting to load `config.toml`, retaining any fixed-text warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,8 @@ fn warning_text(problem: &Problem) -> &'static str {
         Some("swap_log_interval") => "swap_log_interval is invalid; using the default",
         Some("trace_hotkey") => "trace_hotkey is invalid; hotkey disabled",
         Some("trace_on_frame") => "trace_on_frame is invalid; frame trace disabled",
+        Some("proof_pass") => "proof_pass is invalid; no proof pass is drawn",
+        Some("boundary") => "boundary is invalid; no proof pass is drawn",
         Some(_) => "a setting is invalid; using the default",
         None => "unknown setting ignored",
     }
@@ -122,6 +126,8 @@ mod tests {
         assert_eq!(cfg.trace_hotkey, "");
         assert_eq!(cfg.trace_hotkey_vk(), None);
         assert_eq!(cfg.trace_on_frame, 0);
+        assert_eq!(cfg.proof_pass, ProofPass::Off);
+        assert_eq!(cfg.boundary, Boundary::None);
     }
 
     #[test]
@@ -136,6 +142,8 @@ mod tests {
         assert_eq!(loaded.config.swap_log_interval, 600);
         assert_eq!(loaded.config.trace_hotkey, "");
         assert_eq!(loaded.config.trace_on_frame, 0);
+        assert_eq!(loaded.config.proof_pass, ProofPass::Off);
+        assert_eq!(loaded.config.boundary, Boundary::None);
     }
 
     #[test]
@@ -273,6 +281,8 @@ secret_key = \"top_secret_value\"
         const BAD_INTERVAL: &str = "swap_log_interval is invalid; using the default";
         const BAD_HOTKEY: &str = "trace_hotkey is invalid; hotkey disabled";
         const BAD_FRAME: &str = "trace_on_frame is invalid; frame trace disabled";
+        const BAD_PASS: &str = "proof_pass is invalid; no proof pass is drawn";
+        const BAD_BOUNDARY: &str = "boundary is invalid; no proof pass is drawn";
         const UNKNOWN: &str = "unknown setting ignored";
 
         for (input, expected) in [
@@ -289,6 +299,9 @@ secret_key = \"top_secret_value\"
             ("enabled = true\ntrace_hotkey = 9", &[BAD_HOTKEY]),
             ("enabled = true\ntrace_on_frame = -1", &[BAD_FRAME]),
             ("enabled = true\ntrace_on_frame = 1979-05-27", &[BAD_FRAME]),
+            ("enabled = true\nproof_pass = \"TINT\"", &[BAD_PASS]),
+            ("enabled = true\nproof_pass = true", &[BAD_PASS]),
+            ("enabled = true\nboundary = \"zwift\"", &[BAD_BOUNDARY]),
             ("enabled = true\na = 1\nb = 2\n[c]\nd = 3", &[UNKNOWN]),
             ("enabled = true\nEnabled = true", &[UNKNOWN]),
             ("enabled = true\na.b = 1", &[UNKNOWN]),
