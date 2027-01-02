@@ -40,6 +40,58 @@ impl fmt::Display for LogLevel {
     }
 }
 
+/// Proof pass drawn at the boundary (ADR 0003 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofPass {
+    Off,
+    /// Draws the scene back unchanged.
+    Identity,
+    /// Mixes a conspicuous color into the scene.
+    Tint,
+}
+
+impl ProofPass {
+    /// The name used in `config.toml`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Identity => "identity",
+            Self::Tint => "tint",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Off, Self::Identity, Self::Tint]
+            .into_iter()
+            .find(|pass| pass.name() == name)
+    }
+}
+
+/// What marks the end of the 3D scene, where a pass may draw (ADR 0003 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    /// Nothing is ever drawn.
+    None,
+    /// A debug group that only the OpenGL test host emits.
+    TestMarker,
+}
+
+impl Boundary {
+    /// The name used in `config.toml`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TestMarker => "test_marker",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::None, Self::TestMarker]
+            .into_iter()
+            .find(|boundary| boundary.name() == name)
+    }
+}
+
 /// Error returned when `trace_hotkey` does not match a supported key name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidHotkey;
@@ -108,6 +160,10 @@ pub struct Config {
     /// the swap-1 boundary snapshot; `N >= 2` arms at swap `N - 1` to capture
     /// frame `N` through swap `N`).
     pub trace_on_frame: u64,
+    /// Proof pass to draw. It also needs a `boundary`.
+    pub proof_pass: ProofPass,
+    /// Where a proof pass draws.
+    pub boundary: Boundary,
     /// Pre-parsed Windows virtual-key code cached from `trace_hotkey`.
     /// Only [`Config::set`] sets it; other crates read [`Config::trace_hotkey_vk`].
     pub(crate) trace_hotkey_vk_cached: Option<u16>,
@@ -121,6 +177,8 @@ const DEFAULT_SWAP_LOG_INTERVAL: u64 = 600;
 /// Must stay empty: `Config::default()` holds no key code.
 const DEFAULT_TRACE_HOTKEY: &str = "";
 const DEFAULT_TRACE_ON_FRAME: u64 = 0;
+const DEFAULT_PROOF_PASS: ProofPass = ProofPass::Off;
+const DEFAULT_BOUNDARY: Boundary = Boundary::None;
 
 impl Default for Config {
     fn default() -> Self {
@@ -130,6 +188,8 @@ impl Default for Config {
             swap_log_interval: DEFAULT_SWAP_LOG_INTERVAL,
             trace_hotkey: DEFAULT_TRACE_HOTKEY.to_owned(),
             trace_on_frame: DEFAULT_TRACE_ON_FRAME,
+            proof_pass: DEFAULT_PROOF_PASS,
+            boundary: DEFAULT_BOUNDARY,
             trace_hotkey_vk_cached: None,
         }
     }
@@ -151,6 +211,8 @@ impl Config {
             "swap_log_interval" => SettingValue::Integer(self.swap_log_interval),
             "trace_hotkey" => SettingValue::Text(&self.trace_hotkey),
             "trace_on_frame" => SettingValue::Integer(self.trace_on_frame),
+            "proof_pass" => SettingValue::Text(self.proof_pass.name()),
+            "boundary" => SettingValue::Text(self.boundary.name()),
             _ => return None,
         })
     }
@@ -175,6 +237,12 @@ impl Config {
                 self.trace_hotkey_vk_cached = vk;
             }
             ("trace_on_frame", SettingValue::Integer(n)) => self.trace_on_frame = n,
+            ("proof_pass", SettingValue::Text(name)) => {
+                self.proof_pass = ProofPass::from_name(name).ok_or(InvalidValue)?;
+            }
+            ("boundary", SettingValue::Text(name)) => {
+                self.boundary = Boundary::from_name(name).ok_or(InvalidValue)?;
+            }
             _ => return Err(InvalidValue),
         }
         Ok(())
@@ -248,6 +316,14 @@ const LOG_LEVEL_NAMES: &[&str] = &[
     LogLevel::Debug.name(),
 ];
 
+const PROOF_PASS_NAMES: &[&str] = &[
+    ProofPass::Off.name(),
+    ProofPass::Identity.name(),
+    ProofPass::Tint.name(),
+];
+
+const BOUNDARY_NAMES: &[&str] = &[Boundary::None.name(), Boundary::TestMarker.name()];
+
 /// TOML integers are signed 64-bit, so this is the largest value a file can hold.
 const MAX_INTEGER: u64 = i64::MAX as u64;
 
@@ -293,6 +369,22 @@ pub const SETTINGS: &[Setting] = &[
         },
         default: SettingValue::Integer(DEFAULT_TRACE_ON_FRAME),
         description: "Capture frame N once, for automated tests. 0 disables it.",
+        apply: ApplyMode::Startup,
+    },
+    Setting {
+        key: "proof_pass",
+        kind: Kind::Choice(PROOF_PASS_NAMES),
+        default: SettingValue::Text(DEFAULT_PROOF_PASS.name()),
+        description: "Test shader: \"identity\" draws the scene back unchanged, \"tint\" colors \
+                      it. It draws nothing while boundary is \"none\".",
+        apply: ApplyMode::Startup,
+    },
+    Setting {
+        key: "boundary",
+        kind: Kind::Choice(BOUNDARY_NAMES),
+        default: SettingValue::Text(DEFAULT_BOUNDARY.name()),
+        description: "Where a proof pass draws. \"test_marker\" works only in the OpenGL test \
+                      host. No choice draws anything in Zwift yet.",
         apply: ApplyMode::Startup,
     },
 ];
@@ -341,6 +433,16 @@ mod tests {
                 "trace_on_frame",
                 SettingValue::Integer(3),
                 SettingValue::Bool(true),
+            ),
+            (
+                "proof_pass",
+                SettingValue::Text("tint"),
+                SettingValue::Text("Tint"),
+            ),
+            (
+                "boundary",
+                SettingValue::Text("test_marker"),
+                SettingValue::Text("zwift"),
             ),
         ] {
             let mut config = Config::default();

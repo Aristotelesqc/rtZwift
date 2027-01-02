@@ -13,6 +13,11 @@ members = ["crates/rtzwift-ctl", "crates/rtzwift-schema"]
 name = "rtzwift"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Negative controls of the OpenGL state guard, for scripts/test_gl_proof.py.
+# Never part of a DLL that is used.
+guard-faults = []
+
 [dependencies]
 rtzwift-schema = { path = "crates/rtzwift-schema" }
 

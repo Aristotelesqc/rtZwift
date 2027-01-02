@@ -280,6 +280,15 @@ mod platform {
         NonNull::new(proc_addr as *mut c_void)
     }
 
+    /// Address of a function that the system `opengl32.dll` exports. Unlike the
+    /// other ways to resolve one, it leaves the dispatch table as it is, so that
+    /// coverage reports do not change.
+    pub fn find_system_export(name: &core::ffi::CStr) -> Option<usize> {
+        let module = system_opengl_module()?;
+        unsafe { GetProcAddress(module.as_ptr() as HMODULE, name.as_ptr().cast()) }
+            .map(|address| address as usize)
+    }
+
     /// Resolves and caches the real system `opengl32.dll` function pointer for
     /// typed Rust callers. Returns `None` on failure without exposing the
     /// untyped assembly stub.
@@ -322,6 +331,8 @@ mod platform {
     }
 }
 
+#[cfg(windows)]
+pub use platform::find_system_export;
 pub use platform::{dll_directory, pin_self_module, try_resolve_export_ptr, LastErrorGuard};
 
 /// Called by the generated `x86_64` jump-thunk trampoline on first call.
