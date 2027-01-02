@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-# Same version and features as the copy already used by `toml`.
-toml_edit = "0.22"
+toml = "1.2"
+# Keep `toml` and `toml_edit` on the same TOML spec family so `with_positions`
+# spans match `toml::Table` parsing without duplicating `winnow`/`toml_datetime`.
+toml_edit = "0.25"

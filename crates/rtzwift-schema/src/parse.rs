@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use toml::Value;
-use toml_edit::ImDocument;
+use toml_edit::Document;
 
 use crate::{Config, LogLevel, Setting, SettingValue, SETTINGS};
 
@@ -96,7 +96,7 @@ fn with_positions(found: Vec<(ProblemKind, &str)>, text: &str, clean: &str) -> V
         return Vec::new();
     }
     let offset = text.len() - clean.len();
-    let document = ImDocument::parse(clean).ok();
+    let document = Document::parse(clean).ok();
     let locate = |kind: ProblemKind, name: &str| {
         let (key, item) = document.as_ref()?.get_key_value(name)?;
         let span = match kind {
@@ -339,6 +339,24 @@ mod tests {
         let text = "\u{feff}enabled = 7\n";
         let parsed = parse(text);
         assert_eq!(slice(text, &parsed.problems[0]), "7");
+    }
+
+    #[test]
+    fn toml_1_1_syntax_keeps_positions_for_problems() {
+        let text = "enabled = 7\nextra = { a = 1, }\n";
+        let parsed = parse(text);
+        let found: Vec<_> = parsed
+            .problems
+            .iter()
+            .map(|p| (p.kind, p.key, slice(text, p)))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (ProblemKind::Invalid, Some("enabled"), "7"),
+                (ProblemKind::Unknown, None, "extra"),
+            ]
+        );
     }
 
     #[test]
