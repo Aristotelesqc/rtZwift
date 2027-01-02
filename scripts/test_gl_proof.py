@@ -1518,21 +1518,29 @@ def child_main(argv: list[str]) -> int:
 # --------------------------------------------------------------------------
 
 
-def run_child(options: base.Options, case: Case, mode: str, fault: str | None = None) -> dict:
+def run_child(
+    options: base.Options,
+    case: Case,
+    mode: str,
+    fault: str | None = None,
+    script: str = __file__,
+    arguments: tuple[str, ...] = (),
+) -> dict:
+    """Another script that shares this host gives its own path and arguments."""
     case_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{case.name}-{mode}-", dir=options.work_dir))
     dll = options.system_dll
     if MODES[mode] is not None:
         shutil.copy2(options.proxy_dll, case_dir / "opengl32.dll")
         (case_dir / "config.toml").write_text(MODES[mode], encoding="ascii")
         dll = base.child_path(case_dir / "opengl32.dll")
-    script = base.child_path(pathlib.Path(__file__).resolve())
+    script = base.child_path(pathlib.Path(script).resolve())
     environment = {**os.environ, **case.mesa_env}
     environment.pop("RTZ_GUARD_FAULT", None)
     if fault:
         environment["RTZ_GUARD_FAULT"] = fault
     try:
         process = subprocess.run(
-            [*options.child_python, "-B", script, "--child", dll, case.name, mode],
+            [*options.child_python, "-B", script, "--child", dll, case.name, mode, *arguments],
             cwd=case_dir,
             env=environment,
             stdin=subprocess.DEVNULL,
@@ -1554,6 +1562,7 @@ def run_child(options: base.Options, case: Case, mode: str, fault: str | None = 
     result["traced"] = [re.findall(r"^seq=\d+ count=\d+ \S+", text, re.M) for text in traces]
     log = case_dir / "rtzwift.log"
     result["log"] = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    result["directory"] = str(case_dir)
     return result
 
 
