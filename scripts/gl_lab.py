@@ -55,6 +55,7 @@ MODERN = {
     "glDrawArraysInstanced": (None, UINT, INT, INT, INT),
     "glUniformMatrix4fv": (None, INT, INT, c.c_ubyte, c.c_void_p),
     "glUniform4f": (None, INT, FLOAT, FLOAT, FLOAT, FLOAT),
+    "wglSwapIntervalEXT": (INT, INT),
 }
 
 # --------------------------------------------------------------------------
@@ -156,7 +157,13 @@ class Lab(proof.ProofHost):
         super().__init__(dll, CASE, mode)
         for name, (ret, *args) in MODERN.items():
             address = self.wglGetProcAddress(name.encode())
+            if not address or address in (1, 2, 3, 2**64 - 1):
+                raise RuntimeError(f"the driver has no {name}")
             setattr(self, name, c.WINFUNCTYPE(ret, *args)(address))
+        # With VSync, the first OpenGL query of a frame can wait for the screen,
+        # and the proxy would count that wait as its own time.
+        if not self.wglSwapIntervalEXT(0):
+            raise RuntimeError("the driver refused to turn VSync off")
         self.log_must_hold: list[str] = []
         self.width, self.height = width, height
         self.color, depth = self.gen(self.glGenTextures), self.gen(self.glGenTextures)
@@ -341,11 +348,20 @@ def image(result: dict, view: str, name: str) -> bytes:
 TIMES = {"gpu_us": "pass_gpu_us", "guard_cpu_us": "guard_cpu_us", "checks_cpu_us": "checks_cpu_us"}
 
 
-def costs(log: str, frames: int) -> dict[str, dict[str, float]]:
+def cost_warnings(measured: dict, frames: int) -> list[str]:
+    """Why the GPU time is missing, or does not stand for every frame."""
+    samples = measured.get("gpu_us", {}).get("samples", 0)
+    warnings = [] if samples >= frames else [f"GPU time of {samples} frame(s) out of {frames}"]
+    if missed := measured.get("gpu_missed"):
+        warnings.append(f"{missed} frame(s) without a free GPU timer")
+    return warnings
+
+
+def costs(log: str, frames: int) -> dict:
     """Mean times of the measured frames. The log counts from the launch, so
     what it had after the warm-up is taken away."""
     lines = {int(re.search(r"drawn=(\d+)", line)[1]): line for line in proof.SUMMARY.findall(log)}
-    result = {}
+    result: dict = {}
     for name, label in TIMES.items():
         totals = []
         for drawn in (WARM_FRAMES, WARM_FRAMES + frames):
@@ -353,6 +369,8 @@ def costs(log: str, frames: int) -> dict[str, dict[str, float]]:
             totals.append((float(found[1]) * int(found[2]), int(found[2])) if found else None)
         if None not in totals and (count := totals[1][1] - totals[0][1]) > 0:
             result[name] = {"mean": round((totals[1][0] - totals[0][0]) / count, 1), "samples": count}
+    first, last = (re.search(r"pass_gpu_missed=(\d+)", lines.get(n, "")) for n in (WARM_FRAMES, WARM_FRAMES + frames))
+    result["gpu_missed"] = (int(last[1]) if last else 0) - (int(first[1]) if first else 0)
     return result
 
 
@@ -528,15 +546,18 @@ def compare(args: argparse.Namespace, options: base.Options) -> int:
             reports[name] = {"failures": failures}
             if name != "off":
                 reports[name]["costs"] = costs(result.get("log", ""), args.frames)
+                reports[name]["warnings"] = cost_warnings(reports[name]["costs"], args.frames)
         if args.out:
             write_images(args.out, args.size, views, results)
 
     software = any(name in renderer for name in SOFTWARE_RENDERERS)
     for name, report in reports.items():
-        times = ", ".join(f"{key} {value['mean']:g}" for key, value in report.get("costs", {}).items())
+        times = ", ".join(f"{key} {value['mean']:g}" for key, value in report.get("costs", {}).items() if key in TIMES)
         print(f"{'FAILED' if report['failures'] else 'PASSED':14}{name}{': ' + times if times else ''}")
         for failure in report["failures"][:6]:
             print(f"    {failure}")
+        for warning in report.get("warnings", []):
+            print(f"    warning: {warning}")
     print(f"\nRenderer: {renderer}{' (software: these times are not a GPU cost)' if software else ''}")
     exit_code = 1 if any(report["failures"] for report in reports.values()) else 0
     if args.out:
@@ -558,6 +579,7 @@ def compare(args: argparse.Namespace, options: base.Options) -> int:
                 "views": stock.get("scenes"),
             },
             "measured_frames": args.frames,
+            "vsync": False,
             "modes": reports,
         }
         args.out.mkdir(parents=True, exist_ok=True)
